@@ -32,13 +32,29 @@ internal object PipSessionHost {
     var aspect: Rational = Rational(16, 9)
     var playing: Boolean = true
     var exoActive by mutableStateOf(false)
+    var exoTabId: Long? = null
+    var exoLaunchId: String? = null
+    var stopExo: (() -> Unit)? = null
     var onAction: ((Boolean) -> Unit)? = null
     var onClosed: ((Boolean) -> Unit)? = null
     var onExoClosed: ((Long, Boolean) -> Unit)? = null
     var closePip: (() -> Unit)? = null
+
+    fun stopExoForTab(tabId: Long) {
+        if (exoTabId != tabId) return
+        onExoClosed = null
+        val stop = stopExo
+        if (stop == null) {
+            exoTabId = null
+            exoLaunchId = null
+        } else {
+            stop()
+        }
+    }
 }
 
 class PipActivity : Activity() {
+    private var ownsPip = false
     private var player: ExoPlayer? = null
     private var playerView: PlayerView? = null
     private var geckoView: GeckoView? = null
@@ -84,10 +100,14 @@ class PipActivity : Activity() {
         val url = intent.getStringExtra("url")?.takeIf { it.isNotBlank() }
         val hostSession = if (url == null) PipSessionHost.session else null
 
-        if (url == null && hostSession == null) {
+        val launchId = intent.getStringExtra("exoLaunchId")
+        if ((url == null && hostSession == null) ||
+            (url != null && (launchId == null || launchId != PipSessionHost.exoLaunchId))
+        ) {
             finish()
             return
         }
+        ownsPip = true
 
         if (url != null) {
             val mime = intent.getStringExtra("mime")?.takeIf { it.isNotBlank() }
@@ -121,6 +141,10 @@ class PipActivity : Activity() {
             player = exo
             view.player = exo
             PipSessionHost.exoActive = true
+            PipSessionHost.stopExo = {
+                exo.stop()
+                finishAndRemoveTask()
+            }
             PipSessionHost.closePip = {
                 closedByUser = false
                 finishAndRemoveTask()
@@ -308,11 +332,18 @@ class PipActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 26) {
             runCatching { unregisterReceiver(pipReceiver) }
         }
+        if (!ownsPip) {
+            super.onDestroy()
+            return
+        }
         val onClosed = PipSessionHost.onClosed
         val onExoClosed = PipSessionHost.onExoClosed
         val wasHostingSession = attachedSession != null && PipSessionHost.session === attachedSession
         PipSessionHost.session = null
         PipSessionHost.exoActive = false
+        PipSessionHost.exoTabId = null
+        PipSessionHost.exoLaunchId = null
+        PipSessionHost.stopExo = null
         PipSessionHost.onAction = null
         PipSessionHost.onClosed = null
         PipSessionHost.onExoClosed = null

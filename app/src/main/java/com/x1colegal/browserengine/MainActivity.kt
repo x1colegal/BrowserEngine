@@ -444,7 +444,7 @@ class MainActivity : ComponentActivity() {
 
     private fun enterExoPip(tab: BrowserSession, aspectOverride: Rational? = null, deferLaunch: Boolean = false): Boolean {
         val mediaTarget = tab.media ?: return false
-        if (Build.VERSION.SDK_INT < 26 || !supportsPip || PipSessionHost.session != null || PipSessionHost.exoActive) return false
+        if (Build.VERSION.SDK_INT < 26 || !supportsPip || PipSessionHost.session != null || PipSessionHost.exoTabId != null) return false
         val exo = nativePlayer
         val posMs = exo?.currentPosition?.coerceAtLeast(0L) ?: 0L
         val playing = exo?.let { it.isPlaying || it.playWhenReady } ?: true
@@ -455,8 +455,11 @@ class MainActivity : ComponentActivity() {
         } ?: Rational(16, 9)
         exo?.pause()
         PipSessionHost.aspect = aspect
+        val launchId = java.util.UUID.randomUUID().toString()
+        PipSessionHost.exoTabId = tab.id
+        PipSessionHost.exoLaunchId = launchId
         PipSessionHost.onExoClosed = { closedPos, wasPlaying ->
-            nativePlayer?.let { p ->
+            nativePlayer?.takeIf { browser.current === tab && tab.media == mediaTarget }?.let { p ->
                 val userResumedMain = p.playWhenReady || p.isPlaying
                 if (closedPos > 0L) p.seekTo(closedPos)
                 if (userResumedMain || wasPlaying) p.play() else p.pause()
@@ -467,16 +470,23 @@ class MainActivity : ComponentActivity() {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             putExtra("url", resolveLocalPlaybackUri(appCtx, mediaTarget.playUrl))
             putExtra("mime", mediaTarget.mime)
+            putExtra("exoLaunchId", launchId)
             putExtra("positionMs", posMs)
             putExtra("playing", playing)
         }
+        fun launch(): Boolean {
+            if (PipSessionHost.exoLaunchId != launchId) return false
+            return runCatching { appCtx.startActivity(intent); true }.getOrElse {
+                PipSessionHost.stopExoForTab(tab.id)
+                if (playing) exo?.play()
+                false
+            }
+        }
         if (deferLaunch) {
-            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                runCatching { appCtx.startActivity(intent) }
-            }, 50L)
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ launch() }, 50L)
             return true
         }
-        return runCatching { appCtx.startActivity(intent); true }.getOrDefault(false)
+        return launch()
     }
 
     private fun enterCurrentVideoPip(deferLaunch: Boolean = false): Boolean {
@@ -939,10 +949,10 @@ private class BrowserTabs(
     }
 
     fun canReloadHome(tab: BrowserSession): Boolean =
-        !tab.nativeHome || (!tab.homeLoading && homeBackoffSeconds == 0 && hasLoadedNativeHome)
+        tab.media != null || !tab.nativeHome || (!tab.homeLoading && homeBackoffSeconds == 0 && hasLoadedNativeHome)
 
     fun reload(tab: BrowserSession) {
-        if (tab.nativeHome) {
+        if (tab.media == null && tab.nativeHome) {
             if (!canReloadHome(tab)) return
             nativeHomeSections = null
             nativeHomeWeather = null
@@ -1135,7 +1145,13 @@ private class BrowserSession(
     }
     var failure by mutableStateOf<String?>(null)
         private set
-    var media by mutableStateOf<MediaTarget?>(null)
+    private var mediaTarget by mutableStateOf<MediaTarget?>(null)
+    var media: MediaTarget?
+        get() = mediaTarget
+        set(value) {
+            if (mediaTarget != null && mediaTarget != value) PipSessionHost.stopExoForTab(id)
+            mediaTarget = value
+        }
     val displayUrl get() = media?.url ?: url
     var mediaReload by mutableIntStateOf(0)
         private set
@@ -1206,10 +1222,19 @@ private class BrowserSession(
         if (old != null && old.isOpen) old.close()
     }
 
+    private var discardClonedPip = false
+
+    private fun cancelClonedPipRequest() {
+        discardClonedPip = true
+        webPipRequested = false
+    }
+
     fun requestClonedPip(onFallback: () -> Unit = {}) {
+        discardClonedPip = false
         pendingClonedPip = true
         updateWebPip(supported = true, inPip = false, clonedPip = true)
         PlatformPip.request(session) {
+            if (!pendingClonedPip) return@request
             pendingClonedPip = false
             updateWebPip(supported = true, inPip = false, clonedPip = false)
             onFallback()
@@ -1226,8 +1251,12 @@ private class BrowserSession(
     init {
         configureSession()
         PlatformPip.configure(session, runtime, onEnter = { cloned ->
-            clearPipSession()
-            pipSession = cloned
+            if (discardClonedPip) {
+                cloned.close()
+            } else {
+                clearPipSession()
+                pipSession = cloned
+            }
         }, onExit = {
             clearPipSession()
         })
@@ -1682,6 +1711,7 @@ private class BrowserSession(
     }
 
     fun close() {
+        PipSessionHost.stopExoForTab(id)
         attachedWebView = null
         modeHandler.removeCallbacksAndMessages(null)
         clearPipSession()
@@ -1826,10 +1856,17 @@ private class BrowserSession(
 
     fun reload(bypassCache: Boolean) {
         if (media != null) {
+            PipSessionHost.stopExoForTab(id)
             mediaReload++
             return
         }
         if (url.isNotEmpty()) {
+            if (pipSession != null || pendingClonedPip) {
+                val source = session
+                cancelClonedPipRequest()
+                clearPipSession()
+                PlatformPip.exit(source)
+            }
             failure = null
             security = null
             if (extensionReady) {
@@ -1855,8 +1892,12 @@ private class BrowserSession(
         session = createSession()
         configureSession()
         PlatformPip.configure(session, runtime, onEnter = { cloned ->
-            clearPipSession()
-            pipSession = cloned
+            if (discardClonedPip) {
+                cloned.close()
+            } else {
+                clearPipSession()
+                pipSession = cloned
+            }
         }, onExit = {
             clearPipSession()
         })

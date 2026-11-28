@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.12
+
+- Close web picture-in-picture when reloading its source page to prevent a frozen video window.
+- Reload ExoPlayer media in its tab, including media opened from Home. Reloading closes ExoPlayer picture-in-picture and returns playback to the tab.
+- Close ExoPlayer picture-in-picture when closing its tab or leaving playback with Android Back.
+
 ## 2.11
 
 - Added YouTube-style bitrate (measuring compressed video/audio sample bytes per second in `MediaCodecVideoRenderer`/`MediaCodecAudioRenderer` when track metadata omits bitrate), FPS, codec, sample rate, channel count, and resolution details to `VideoTracksDialog` across HLS, video, and audio tracks; removed the "Automatic" option to default to the highest quality track, prevented local `file://` items from being recorded in history, and fixed the top-bar gear menu toggle with animated close.
