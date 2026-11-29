@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.2
+
+- Improve connection inspection diagnostics with the page path, redirect count, HTTP response status, and request events.
+- Disable GeckoView service workers when **Disable website cache** is enabled so intercepted page loads do not hide connection details on affected sites. Re-enabling the cache can bring back missing TLS, IP, and HTTP version details.
+
 ## 3.1
 
 - Add a full-screen weather view with condition-based backgrounds, a 10-day forecast, and selectable daily details.

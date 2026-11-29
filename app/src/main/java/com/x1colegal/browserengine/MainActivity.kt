@@ -693,6 +693,7 @@ internal object BrowserRuntime {
             appendLine("  network.http.http3.enable: $http3Enabled")
             appendLine("  browser.cache.disk.enable: ${!websiteCacheDisabled}")
             appendLine("  browser.cache.memory.enable: ${!websiteCacheDisabled}")
+            appendLine("  dom.serviceWorkers.enabled: ${!websiteCacheDisabled}")
             for (cipher in TlsCipherSuite.entries) {
                 appendLine("  ${cipher.preference}: ${cipher in enabledCiphers}")
             }
@@ -1222,6 +1223,10 @@ private class BrowserSession(
     private var modeChangeUrl: String? = null
     private var modeTrace = 0
 
+    private fun traceConnection(message: String) {
+        if (BuildConfig.DEBUG) android.util.Log.d("BrowserEngineConnection", "tab=$id $message")
+    }
+
     private fun traceMode(message: String) {
         if (BuildConfig.DEBUG && modeTrace > 0) android.util.Log.d("BrowserEngineMode", "tab=$id switch=$modeTrace $message")
     }
@@ -1483,6 +1488,7 @@ private class BrowserSession(
                 if (session === this@BrowserSession.session && !nativeHome && url.toHttpUriOrNull() != null) {
                     rejectedCertificate = null
                     modePageStarted = true
+                    traceConnection("start host=${url.toHttpUriOrNull()?.httpHost}")
                     traceMode("pageStart host=${url.toHttpUriOrNull()?.httpHost}")
                     this@BrowserSession.url = url
                     PasswordManager.activeSuggestions = emptyList()
@@ -1515,6 +1521,7 @@ private class BrowserSession(
 
             override fun onPageStop(session: GeckoSession, success: Boolean) {
                 if (session !== this@BrowserSession.session || nativeHome) return
+                traceConnection("stop host=${url.toHttpUriOrNull()?.httpHost} success=$success hasReport=${securityFor(url) != null}")
                 traceMode("pageStop success=$success host=${url.toHttpUriOrNull()?.httpHost} hasInspectorReport=${security != null}")
                 if (success && modePageStarted && desktop && mobilePageUrl != null && firstDesktopPage == null) {
                     firstDesktopPage = url.substringBefore('#')
@@ -1624,6 +1631,10 @@ private class BrowserSession(
                 override fun onMessage(nativeApp: String, message: Any, sender: WebExtension.MessageSender): GeckoResult<Any>? {
                     if (session !== inspectedSession || nativeHome || message !is JSONObject) return null
                     if (message.optString("event") == "pageshow") {
+                        traceConnection(
+                            "pageshow host=${message.optString("host")} path=${message.optString("path").take(240)} protocol=${message.optString("nextHopProtocol")} " +
+                                "serviceWorker=${message.optBoolean("serviceWorker")}"
+                        )
                         traceMode(
                             "pageshow host=${message.optString("host")} jsUa=${message.optString("userAgent")} " +
                                 "width=${message.optInt("width")} screenWidth=${message.optInt("screenWidth")} " +
@@ -1631,6 +1642,14 @@ private class BrowserSession(
                                 "serviceWorker=${message.optBoolean("serviceWorker")} workerStart=${message.optDouble("workerStart", 0.0)}"
                         )
                     } else {
+                        traceConnection(
+                            "${message.optString("event").ifBlank { "report" }} host=${message.optString("url").toHttpUriOrNull()?.httpHost} " +
+                                "path=${message.optString("url").toHttpUriOrNull()?.encodedPath.orEmpty().take(240)} " +
+                                "redirects=${message.optInt("redirects")} status=${message.optInt("statusCode").takeIf { it > 0 } ?: "unknown"} " +
+                                "events=${message.optJSONArray("stages")} http=${message.optString("http")} " +
+                                "tls=${message.optString("tls")} hasIp=${message.optString("ip").isNotEmpty()} " +
+                                "fromCache=${message.optBoolean("fromCache")}"
+                        )
                         traceMode(
                             "request host=${message.optString("url").toHttpUriOrNull()?.httpHost} " +
                                 "requestUa=${message.optString("requestUserAgent")} http=${message.optString("http")} " +
@@ -2917,7 +2936,7 @@ private fun BrowserContent(
                         headlineContent = { Text("Disable website cache") },
                         supportingContent = {
                             Text(if (tabs.cacheChangePending) "Restart BrowserEngine to apply this change."
-                                else "Control GeckoView’s disk and memory cache for websites.")
+                                else "Disable the HTTP cache and service workers. This can affect offline sites.")
                         },
                         trailingContent = { Switch(tabs.websiteCacheDisabled, tabs::updateWebsiteCache) }
                     )

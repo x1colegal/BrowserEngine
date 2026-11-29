@@ -24,7 +24,7 @@ browser.webRequest.onBeforeRequest.addListener(request => {
     if (existing && existing.id === request.requestId) {
       existing.url = request.url;
     } else {
-      connections.set(request.tabId, {id: request.requestId, url: request.url});
+      connections.set(request.tabId, {id: request.requestId, url: request.url, stages: ["before"], redirects: 0});
     }
   }
 }, pageRequests);
@@ -55,13 +55,15 @@ browser.webRequest.onHeadersReceived.addListener(async request => {
   if (request.tabId < 0) return;
   let details = connections.get(request.tabId);
   if (details?.id !== request.requestId || details.url !== request.url) {
-    details = {id: request.requestId, url: request.url};
+    details = {id: request.requestId, url: request.url, stages: ["before"], redirects: 0};
     connections.set(request.tabId, details);
   }
   recordPeer(details, request);
+  (details.stages ||= []).push("headers");
   details.ready = browser.webRequest.getSecurityInfo(request.requestId).catch(() => null).then(info => {
     Object.assign(details, {
       http: request.statusLine?.split(" ")[0] || "",
+      statusCode: request.statusCode || 0,
       cipher: info?.cipherSuite || "",
       keyExchange: info?.keaGroupName || "",
       tls: info?.protocolVersion || "",
@@ -78,6 +80,7 @@ browser.webRequest.onBeforeRedirect.addListener(request => {
   const details = connections.get(request.tabId);
   if (details && details.id === request.requestId && request.redirectUrl) {
     details.url = request.redirectUrl;
+    details.redirects = (details.redirects || 0) + 1;
   }
 }, pageRequests);
 
@@ -85,6 +88,8 @@ browser.webRequest.onResponseStarted.addListener(request => {
   const details = connections.get(request.tabId);
   if (details?.id !== request.requestId || details.url !== request.url) return;
   recordPeer(details, request);
+  (details.stages ||= []).push("response");
+  details.statusCode ||= request.statusCode || 0;
   details.fromCache = Boolean(request.fromCache);
   details.http ||= request.statusLine?.split(" ")[0] || "";
   saveOriginReport(request.tabId, details);
@@ -167,6 +172,7 @@ browser.webRequest.onHeadersReceived.addListener(async request => {
   const details = {
     url: request.url,
     http: request.statusLine?.split(" ")[0] || "",
+      statusCode: request.statusCode || 0,
     ip: (!request.fromCache && request.ip) ? request.ip : "",
     fromCache: Boolean(request.fromCache),
     cachedIp: false

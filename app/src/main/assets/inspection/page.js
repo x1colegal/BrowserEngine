@@ -3,6 +3,7 @@
   let generation = 0;
 
   async function report() {
+    if (window !== window.top) return;
     const current = ++generation;
     for (const delay of [0, 100, 500, 1500]) {
       if (delay) await new Promise(resolve => setTimeout(resolve, delay));
@@ -10,21 +11,40 @@
       const latest = await browser.runtime.sendMessage("connection").catch(() => null);
       if (current !== generation) return;
       if (latest) details = latest;
-      const navProtocol = performance.getEntriesByType("navigation")[0]?.nextHopProtocol || "";
-      const payload = details ? {...details, navProtocol} : (navProtocol ? {url: location.href, navProtocol} : null);
+      const navigation = performance.getEntriesByType("navigation")[0];
+      const navProtocol = navigation?.nextHopProtocol || "";
+      const redirects = Math.max(details?.redirects || 0, navigation?.redirectCount || 0);
+      const statusCode = details?.statusCode || navigation?.responseStatus || 0;
+      const payload = details ? {...details, navProtocol, redirects, statusCode}
+        : (navProtocol || redirects || statusCode ? {url: location.href, navProtocol, redirects, statusCode} : null);
       if (payload) {
         const received = await browser.runtime.sendNativeMessage("connection", payload).catch(() => false);
-        if (received && (payload.http || payload.tls)) return;
+        const complete = location.protocol === "https:"
+          ? (payload.http || payload.navProtocol) && payload.tls && payload.cipher && payload.ip
+          : (payload.http || payload.navProtocol) && payload.ip;
+        if (received && complete) return;
       }
+    }
+    if (current === generation) {
+      browser.runtime.sendNativeMessage("connection", {
+        event: "inspection-incomplete",
+        url: location.origin + location.pathname,
+        redirects: Math.max(details?.redirects || 0, performance.getEntriesByType("navigation")[0]?.redirectCount || 0),
+        statusCode: details?.statusCode || performance.getEntriesByType("navigation")[0]?.responseStatus || 0,
+        hasReport: Boolean(details),
+        stages: details?.stages || []
+      }).catch(() => {});
     }
   }
 
   report();
   window.addEventListener("pageshow", () => {
+    if (window !== window.top) return;
     report();
     browser.runtime.sendNativeMessage("connection", {
       event: "pageshow",
       host: location.hostname,
+      path: location.pathname,
       userAgent: navigator.userAgent,
       width: window.innerWidth,
       screenWidth: screen.width,
