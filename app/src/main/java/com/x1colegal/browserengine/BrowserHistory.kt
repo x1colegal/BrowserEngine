@@ -53,8 +53,12 @@ internal class BrowserHistory private constructor(private val app: Context) {
             val id = item.optString("id").takeIf { it.isNotBlank() } ?: return@repeat
             val type = runCatching { HistoryType.valueOf(item.optString("type")) }.getOrDefault(HistoryType.SITE)
             val url = item.optString("url").takeIf { it.isNotBlank() } ?: return@repeat
-            val title = item.optString("title").ifBlank { url }
-            val host = item.optString("host")
+            val savedHost = item.optString("host")
+            val host = if (type == HistoryType.SITE) url.toHttpUriOrNull()?.httpHost?.lowercase() ?: savedHost
+                else savedHost
+            val title = item.optString("title").ifBlank { url }.let {
+                if (it == savedHost && host != savedHost) host else it
+            }
             val timestamp = item.optLong("timestamp", 0L)
             entries.add(HistoryEntry(id, type, title, url, host, timestamp))
         }
@@ -81,7 +85,7 @@ internal class BrowserHistory private constructor(private val app: Context) {
         val suppressedAt = suppressedDownloadUrls[url]
         if (suppressedAt != null && System.currentTimeMillis() - suppressedAt <= 10_000L) return
         val uri = url.toHttpUriOrNull() ?: return
-        val host = uri.host?.lowercase().orEmpty()
+        val host = uri.httpHost?.lowercase().orEmpty()
         if (host.isBlank()) return
         val displayTitle = title.trim().ifBlank { host }
         val existingIndex = entries.indexOfFirst { it.type == HistoryType.SITE && it.url == url }
@@ -139,7 +143,7 @@ internal class BrowserHistory private constructor(private val app: Context) {
         }
         if (!attemptedHosts.add(host)) return
         val scheme = uri.scheme?.lowercase() ?: "https"
-        val port = if (uri.port != -1) ":${uri.port}" else ""
+        val port = if (uri.httpPort != -1) ":${uri.httpPort}" else ""
         val iconUrl = "$scheme://$host$port/favicon.ico"
         scope.launch {
             val bmp = withContext(Dispatchers.IO) {

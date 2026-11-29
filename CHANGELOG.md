@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.1
+
+- Add a full-screen weather view with condition-based backgrounds, a 10-day forecast, and selectable daily details.
+- Load the Home feed and weather independently, show their own backoff countdowns, and refresh both from Home without queuing a second reload.
+- Fix IPv6 host and port parsing on Android 5–7, including certificate matching and history labels.
+- Restore ExoPlayer media with Forward after leaving it with Back.
+- Use the tab’s BrowserEngine User-Agent and Gecko network stack for ExoPlayer picture-in-picture.
+
 ## 3.0
 
 - Add single and multiple file uploads through the Android file picker.

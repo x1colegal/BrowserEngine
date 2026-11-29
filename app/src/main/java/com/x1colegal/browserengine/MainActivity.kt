@@ -476,6 +476,8 @@ class MainActivity : ComponentActivity() {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             putExtra("url", resolveLocalPlaybackUri(appCtx, mediaTarget.playUrl))
             putExtra("mime", mediaTarget.mime)
+            putExtra("userAgent", BrowserNetwork.agent(tab.desktop))
+            putExtra("referer", mediaTarget.referer)
             putExtra("exoLaunchId", launchId)
             putExtra("positionMs", posMs)
             putExtra("playing", playing)
@@ -776,11 +778,10 @@ private class BrowserTabs(
         private set
     var weatherUpdating by mutableStateOf(false)
         private set
+    var weatherBackoffSeconds by mutableIntStateOf(0)
+        private set
     var weatherError by mutableStateOf<String?>(null)
         private set
-    var homeBackoffSeconds by mutableIntStateOf(0)
-        private set
-    private var hasLoadedNativeHome by mutableStateOf(false)
     var incognito by mutableStateOf(false)
         private set
     val savedWeatherLocation get() = homeClient.savedWeatherLocation()
@@ -880,7 +881,6 @@ private class BrowserTabs(
         incognito = !incognito
         homeRequests.values.forEach { it.cancel() }
         homeRequests.clear()
-        homeBackoffSeconds = 0
         nativeHomeSections = null
         nativeHomeWeather = null
         val oldTabs = tabs.toList()
@@ -898,20 +898,22 @@ private class BrowserTabs(
     private fun showHome(tab: BrowserSession) {
         homeRequests.remove(tab)?.cancel()
         tab.showHome(homePresentation == HomePresentation.NativeFeed)
-        if (homePresentation == HomePresentation.NativeFeed) loadNativeHome(tab)
+        if (homePresentation == HomePresentation.NativeFeed) {
+            loadNativeHome(tab)
+            if (nativeHomeWeather == null) refreshWeather()
+        }
     }
 
-    private fun loadNativeHome(tab: BrowserSession) {
-        tab.beginHomeLoading()
-        homeBackoffSeconds = 0
-        homeRequests[tab] = homeScope.launch {
+    private fun loadNativeHome(tab: BrowserSession, manualReload: Boolean = false) {
+        tab.beginHomeLoading(manualReload)
+        val job = homeScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             val requestJob = coroutineContext[kotlinx.coroutines.Job]
             try {
                 val data = withContext(Dispatchers.IO) {
                     runCatching {
                         homeClient.loadNativeHome { seconds ->
-                            if (homeRequests[tab] === requestJob) {
-                                homeBackoffSeconds = seconds
+                            homeScope.launch {
+                                if (homeRequests[tab] === requestJob) tab.homeBackoffSeconds = seconds
                             }
                         }
                     }.onFailure {
@@ -922,18 +924,18 @@ private class BrowserTabs(
                 if (!tabs.contains(tab) || !tab.nativeHome) return@launch
                 if (data != null) {
                     nativeHomeSections = data.sections
-                    nativeHomeWeather = data.weather
-                    hasLoadedNativeHome = true
+                    if (nativeHomeWeather == null && !weatherUpdating) nativeHomeWeather = data.weather
                 }
                 tab.finishHomeLoading()
             } finally {
                 if (homeRequests[tab] === coroutineContext[kotlinx.coroutines.Job]) {
-                    homeBackoffSeconds = 0
                     homeRequests.remove(tab)
                     tab.finishHomeLoading()
                 }
             }
         }
+        homeRequests[tab] = job
+        job.start()
     }
 
     suspend fun searchWeatherLocations(query: String): List<WeatherLocationResult> =
@@ -946,11 +948,16 @@ private class BrowserTabs(
         homeScope.launch {
             try {
                 val updated = withContext(Dispatchers.IO) {
-                    runCatching { homeClient.updateWeather(location, label) }
+                    runCatching {
+                        homeClient.updateWeather(location, label) { seconds ->
+                            homeScope.launch { weatherBackoffSeconds = seconds }
+                        }
+                    }
                 }
                 updated.onSuccess { nativeHomeWeather = it }
                 updated.onFailure { weatherError = "Could not load weather for \"${label ?: location}\"." }
             } finally {
+                weatherBackoffSeconds = 0
                 weatherUpdating = false
             }
         }
@@ -962,15 +969,17 @@ private class BrowserTabs(
         updateWeather(saved, homeClient.savedWeatherLabel().takeIf { it.isNotBlank() })
     }
 
-    fun canReloadHome(tab: BrowserSession): Boolean =
-        tab.media != null || !tab.nativeHome || (!tab.homeLoading && homeBackoffSeconds == 0 && hasLoadedNativeHome)
+    fun canReload(tab: BrowserSession): Boolean =
+        tab.media != null || !tab.nativeHome || !tab.homeReloading
 
     fun reload(tab: BrowserSession) {
+        if (!canReload(tab)) return
         if (tab.media == null && tab.nativeHome) {
-            if (!canReloadHome(tab)) return
+            homeRequests.remove(tab)?.cancel()
             nativeHomeSections = null
             nativeHomeWeather = null
-            openHome(tab)
+            loadNativeHome(tab, manualReload = true)
+            refreshWeather()
         } else {
             tab.reload()
         }
@@ -1109,8 +1118,7 @@ private class BrowserSession(
     fun securityFor(targetUrl: String): JSONObject? {
         val direct = security?.takeIf { it.optString("url").sameOriginAs(targetUrl) }
         if (direct != null) return direct
-        val uri = targetUrl.toHttpUriOrNull() ?: return null
-        val key = "${uri.scheme?.lowercase()}://${uri.host?.lowercase()}:${uri.port}"
+        val key = targetUrl.toHttpUriOrNull()?.httpOriginKey() ?: return null
         return originSecurity[key]
     }
     var mediaSecurity by mutableStateOf<JSONObject?>(null)
@@ -1119,17 +1127,18 @@ private class BrowserSession(
     private var mediaCertificate by mutableStateOf<Pair<String, java.security.cert.X509Certificate>?>(null)
     private var rejectedCertificate by mutableStateOf<Pair<String, java.security.cert.X509Certificate>?>(null)
     private var lastAcceptedCertificate by mutableStateOf<Pair<String, java.security.cert.X509Certificate>?>(null)
-    private fun String.normalizedHost(): String = trim().removePrefix("[").removeSuffix("]").lowercase()
     val certificateRejected get() = rejectedCertificate?.first == displayUrl.substringBefore('#')
     val certificate get(): java.security.cert.X509Certificate? {
         if (certificateRejected) return rejectedCertificate?.second
-        val currentHost = displayUrl.toHttpUriOrNull()?.host?.normalizedHost().orEmpty()
+        val currentHost = displayUrl.toHttpUriOrNull()?.httpHost?.normalizedHost().orEmpty()
         if (currentHost.isEmpty()) return null
         if (media != null) {
             return mediaCertificate?.takeIf { it.first == currentHost }?.second
                 ?: lastAcceptedCertificate?.takeIf { it.first == currentHost }?.second
         }
-        return pageCertificate?.takeIf { it.host.orEmpty().normalizedHost() == currentHost }?.certificate
+        return pageCertificate?.takeIf {
+            (it.origin?.toHttpUriOrNull()?.httpHost ?: it.host).orEmpty().normalizedHost() == currentHost
+        }?.certificate
             ?: lastAcceptedCertificate?.takeIf { it.first == currentHost }?.second
     }
 
@@ -1139,7 +1148,7 @@ private class BrowserSession(
 
     fun updateMediaCertificate(responseUrl: String, cert: java.security.cert.X509Certificate?) {
         if (cert == null) return
-        val certHost = responseUrl.toHttpUriOrNull()?.host?.normalizedHost().orEmpty()
+        val certHost = responseUrl.toHttpUriOrNull()?.httpHost?.normalizedHost().orEmpty()
         if (certHost.isNotEmpty()) {
             mediaCertificate = certHost to cert
             lastAcceptedCertificate = certHost to cert
@@ -1147,6 +1156,7 @@ private class BrowserSession(
     }
 
     fun openMedia(target: MediaTarget, cert: java.security.cert.X509Certificate? = null) {
+        mediaForward = null
         if (pipSession != null || pendingClonedPip) {
             exitClonedPip()
         }
@@ -1165,6 +1175,14 @@ private class BrowserSession(
     }
     var failure by mutableStateOf<String?>(null)
         private set
+    private var mediaForward by mutableStateOf<MediaTarget?>(null)
+    val hasForwardEntry get() = media == null && (mediaForward != null || canGoForward)
+
+    fun backFromMedia() {
+        mediaForward = media
+        media = null
+    }
+
     private var mediaTarget by mutableStateOf<MediaTarget?>(null)
     var media: MediaTarget?
         get() = mediaTarget
@@ -1291,7 +1309,7 @@ private class BrowserSession(
                 prompt: GeckoSession.PromptDelegate.AuthPrompt
             ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
                 val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
-                val host = url.toHttpUriOrNull()?.host ?: "site"
+                val host = url.toHttpUriOrNull()?.httpHost ?: "site"
                 val message = prompt.message.orEmpty()
                 val key = host
                 pendingHttpAuth = PendingHttpAuth(
@@ -1370,6 +1388,7 @@ private class BrowserSession(
                     this@BrowserSession.url = url
                     PasswordManager.activeSuggestions = emptyList()
                     if (changed) {
+                        mediaForward = null
                         pendingNavigationUrls.add(url)
                         attachedWebView?.postDelayed({ captureThumbnail() }, 600)
                     }
@@ -1427,7 +1446,7 @@ private class BrowserSession(
                 rejectedCertificate = uri
                     ?.takeIf { it.toHttpUriOrNull()?.scheme.equals("https", true) }
                     ?.let { failedUrl -> error.certificate?.let { failedUrl.substringBefore('#') to it } }
-                val certHost = uri?.toHttpUriOrNull()?.host?.normalizedHost().orEmpty()
+                val certHost = uri?.toHttpUriOrNull()?.httpHost?.normalizedHost().orEmpty()
                 if (certHost.isNotEmpty() && error.certificate != null) {
                     lastAcceptedCertificate = certHost to error.certificate!!
                 }
@@ -1464,7 +1483,7 @@ private class BrowserSession(
                 if (session === this@BrowserSession.session && !nativeHome && url.toHttpUriOrNull() != null) {
                     rejectedCertificate = null
                     modePageStarted = true
-                    traceMode("pageStart host=${url.toHttpUriOrNull()?.host}")
+                    traceMode("pageStart host=${url.toHttpUriOrNull()?.httpHost}")
                     this@BrowserSession.url = url
                     PasswordManager.activeSuggestions = emptyList()
                     title = ""
@@ -1496,7 +1515,7 @@ private class BrowserSession(
 
             override fun onPageStop(session: GeckoSession, success: Boolean) {
                 if (session !== this@BrowserSession.session || nativeHome) return
-                traceMode("pageStop success=$success host=${url.toHttpUriOrNull()?.host} hasInspectorReport=${security != null}")
+                traceMode("pageStop success=$success host=${url.toHttpUriOrNull()?.httpHost} hasInspectorReport=${security != null}")
                 if (success && modePageStarted && desktop && mobilePageUrl != null && firstDesktopPage == null) {
                     firstDesktopPage = url.substringBefore('#')
                 }
@@ -1613,7 +1632,7 @@ private class BrowserSession(
                         )
                     } else {
                         traceMode(
-                            "request host=${message.optString("url").toHttpUriOrNull()?.host} " +
+                            "request host=${message.optString("url").toHttpUriOrNull()?.httpHost} " +
                                 "requestUa=${message.optString("requestUserAgent")} http=${message.optString("http")} " +
                                 "tls=${message.optString("tls")} hasIp=${message.optString("ip").isNotEmpty()} " +
                                 "fromCache=${message.optBoolean("fromCache")}"
@@ -1622,8 +1641,7 @@ private class BrowserSession(
                             message.optString("navProtocol").isNotEmpty() || message.optString("ip").isNotEmpty()
                         ) {
                             security = message
-                            message.optString("url").toHttpUriOrNull()?.let { u ->
-                                val key = "${u.scheme?.lowercase()}://${u.host?.lowercase()}:${u.port}"
+                            message.optString("url").toHttpUriOrNull()?.httpOriginKey()?.let { key ->
                                 originSecurity[key] = message
                             }
                         }
@@ -1772,7 +1790,7 @@ private class BrowserSession(
         firstDesktopPage = null
         desktop = value
         modeTrace++
-        traceMode("switch desktop=$desktop targetHost=${target.toHttpUriOrNull()?.host} expectedUa=${BrowserNetwork.agent(desktop)}")
+        traceMode("switch desktop=$desktop targetHost=${target.toHttpUriOrNull()?.httpHost} expectedUa=${BrowserNetwork.agent(desktop)}")
         preferences.edit().putBoolean("desktop", value).apply()
         if (homeEntryActive && media == null) {
             session.settings.setUserAgentMode(userAgentMode())
@@ -1795,7 +1813,7 @@ private class BrowserSession(
         modeChangeUrl = null
         modePageStarted = false
         url = target
-        traceMode("attached host=${target.toHttpUriOrNull()?.host} userAgentMode=${session.settings.userAgentMode} viewportMode=${session.settings.viewportMode} override=${session.settings.userAgentOverride}")
+        traceMode("attached host=${target.toHttpUriOrNull()?.httpHost} userAgentMode=${session.settings.userAgentMode} viewportMode=${session.settings.viewportMode} override=${session.settings.userAgentOverride}")
         session.load(GeckoSession.Loader().uri(target).flags(GeckoSession.LOAD_FLAGS_BYPASS_CACHE))
     }
 
@@ -1839,6 +1857,7 @@ private class BrowserSession(
         firstDesktopPage = null
         pageCertificate = null
         rejectedCertificate = null
+        mediaForward = null
         homeEntryActive = false
         nativeHome = false
         media = null
@@ -1857,6 +1876,7 @@ private class BrowserSession(
         firstDesktopPage = null
         pageCertificate = null
         rejectedCertificate = null
+        mediaForward = null
         homeEntryActive = false
         nativeHome = false
         media = null
@@ -1885,6 +1905,7 @@ private class BrowserSession(
         firstDesktopPage = null
         pageCertificate = null
         rejectedCertificate = null
+        mediaForward = null
         homeEntryActive = false
         nativeHome = false
         media = null
@@ -1895,11 +1916,19 @@ private class BrowserSession(
         if (extensionReady) session.loadUri(target) else pendingUrl = target
     }
 
-    fun beginHomeLoading() {
+    var homeBackoffSeconds by mutableIntStateOf(0)
+    var homeReloading by mutableStateOf(false)
+        private set
+
+    fun beginHomeLoading(manualReload: Boolean) {
+        homeBackoffSeconds = 0
+        homeReloading = manualReload
         homeLoading = true
     }
 
     fun finishHomeLoading() {
+        homeBackoffSeconds = 0
+        homeReloading = false
         homeLoading = false
     }
 
@@ -1929,7 +1958,11 @@ private class BrowserSession(
     }
 
     fun moveInHistory(forward: Boolean) {
-        if (forward && !canGoForward || !forward && !canGoBack) return
+        if (forward) {
+            mediaForward?.let { openMedia(it); return }
+            if (!canGoForward) return
+        } else if (!canGoBack) return
+        mediaForward = null
         media = null
         stopWebPipForNavigation()
         sendWebPipAction("pause", false)
@@ -1944,6 +1977,7 @@ private class BrowserSession(
 
     fun openHomeEntry() {
         if (homeEntryActive) return
+        mediaForward = null
         stopWebPipForNavigation()
         sendWebPipAction("pause", false)
         webMediaSession?.pause()
@@ -2008,7 +2042,7 @@ private class BrowserSession(
     }
 }
 
-private enum class Screen { Browser, Settings, Theme, HttpVersions, TlsCiphers, Cookies, Connection, Certificate, Downloads, History }
+private enum class Screen { Browser, Settings, Theme, HttpVersions, TlsCiphers, Cookies, Connection, Certificate, Downloads, History, Weather }
 
 @Composable
 private fun UpdateRequiredScreen() {
@@ -2487,7 +2521,7 @@ private fun BrowserContent(
             screen == Screen.Theme || screen == Screen.HttpVersions || screen == Screen.TlsCiphers || screen == Screen.Cookies -> screen = Screen.Settings
             screen == Screen.Certificate -> screen = Screen.Connection
             screen != Screen.Browser -> screen = Screen.Browser
-            media != null -> browser.media = null
+            media != null -> browser.backFromMedia()
             browser.canGoBack -> browser.moveInHistory(forward = false)
             browser.closeOnBack && tabs.tabs.size > 1 -> tabs.closeTab(browser)
             else -> tabs.openHome(browser)
@@ -2563,6 +2597,7 @@ private fun BrowserContent(
                     Screen.Downloads -> "Downloads"
                     Screen.History -> "History"
                     Screen.Certificate -> "Certificate Details"
+                    Screen.Weather -> "Weather"
                     else -> "Connection details"
                 }, back
             )
@@ -2606,11 +2641,10 @@ private fun BrowserContent(
                         }
                     )
                     val edited = address.text.toString() != displayedUrl
-                    val reloadEnabled = edited || tabs.canReloadHome(browser)
                     NavigationIcon(
                         if (edited) Icons.AutoMirrored.Filled.ArrowForward else Icons.Default.Refresh,
                         if (edited) "Go" else "Reload",
-                        enabled = reloadEnabled
+                        enabled = edited || tabs.canReload(browser)
                     ) { if (edited) submit() else tabs.reload(browser) }
                 }
                 TabCounter(tabs.tabs.size) {
@@ -2701,7 +2735,7 @@ private fun BrowserContent(
                                         if (ServerExperiment.FORWARD_NAVIGATION.key in activeExperiments) {
                                             DropdownMenuItem(
                                                 text = { Text("Forward") },
-                                                enabled = browser.canGoForward,
+                                                enabled = browser.hasForwardEntry,
                                                 leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowForward, null) },
                                                 onClick = { options = false; browser.moveInHistory(forward = true) }
                                             )
@@ -2915,6 +2949,12 @@ private fun BrowserContent(
                         reload = { screen = Screen.Browser; browser.reload(bypassCache = true) }
                     )
                 }
+                screen == Screen.Weather -> Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    WeatherDetailsScreen(
+                        tabs.nativeHomeWeather, tabs.weatherUpdating, tabs.weatherBackoffSeconds,
+                        tabs.weatherError, tabs::refreshWeather
+                    )
+                }
                 screen == Screen.Certificate -> Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     CertificateDetails(browser.certificate, browser.certificateRejected)
                 }
@@ -2926,8 +2966,13 @@ private fun BrowserContent(
                             tabs.savedWeatherLocation,
                             tabs.weatherUpdating,
                             tabs.weatherError,
+                            tabs.weatherBackoffSeconds,
+                            if (ServerExperiment.WEATHER_DETAILS.key in activeExperiments) ({
+                                screen = Screen.Weather
+                                if (tabs.nativeHomeWeather?.daily.isNullOrEmpty()) tabs.refreshWeather()
+                            }) else null,
                             ServerExperiment.WEATHER_LOADING_PLACEHOLDER.key in activeExperiments,
-                            tabs.homeBackoffSeconds,
+                            browser.homeBackoffSeconds,
                             browser.homeLoading,
                             tabs.incognito,
                             tabs.executor,
@@ -3250,7 +3295,7 @@ private fun TabList(
                 items(tabs.tabs, key = { it.id }) { tab ->
                     val selected = tab === tabs.current
                     val isHome = tab.nativeHome && tab.media == null
-                    val host = tab.displayUrl.toHttpUriOrNull()?.host.orEmpty()
+                    val host = tab.displayUrl.toHttpUriOrNull()?.httpHost.orEmpty()
                     val title = tab.title.takeIf { tab.media == null }.orEmpty().ifBlank { host.ifBlank { "New tab" } }
                     val thumb = if (showThumbnails && !isHome && tab.media == null) tab.thumbnail else null
                     OutlinedCard(
@@ -3514,7 +3559,7 @@ private fun CertificateName(name: android.net.http.SslCertificate.DName) {
             Text("Open a website to see its connection details.")
             return@Column
         }
-        Text(url.host.orEmpty(), style = MaterialTheme.typography.titleLarge)
+        Text(url.httpHost.orEmpty(), style = MaterialTheme.typography.titleLarge)
         if (showCertificate != null) {
             ListItem(
                 headlineContent = { Text("Certificate Details") },

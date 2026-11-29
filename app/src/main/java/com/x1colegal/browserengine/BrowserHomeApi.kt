@@ -14,6 +14,8 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import org.mozilla.geckoview.GeckoWebExecutor
 import org.mozilla.geckoview.WebRequest
@@ -162,6 +164,7 @@ internal data class WeatherLocationResult(val name: String, val display: String,
 internal class HomeSessionClient(context: Context, private val executor: GeckoWebExecutor) {
     private val appContext = context.applicationContext
     private val preferences = AppPrefs.get(appContext, "home_session")
+    private val homeFeedLock = Mutex()
 
     fun savedWeatherLocation(): String = preferences.getString("weather_location", "").orEmpty()
     fun savedWeatherLabel(): String = preferences.getString("weather_label", "").orEmpty()
@@ -202,38 +205,32 @@ internal class HomeSessionClient(context: Context, private val executor: GeckoWe
         return HomeCredentials(id, bearer, expires)
     }
 
-    suspend fun loadNativeHome(onBackoff: (Int) -> Unit = {}): HomeFeedData {
-        fun fetchWithSessionRefresh(): Pair<HomeCredentials, JSONObject> {
-            var session = getOrCreate(onBackoff)
-            val feed = try {
+    // Keep the lock through the blocking retry so a replacement Home load
+    // cannot reuse the same session while its previous request is in backoff.
+    suspend fun loadNativeHome(onBackoff: (Int) -> Unit): HomeFeedData =
+        homeFeedLock.withLock { loadHomeFeed(onBackoff) }
+
+    private fun loadHomeFeed(onBackoff: (Int) -> Unit): HomeFeedData {
+        fun fetchWithSessionRefresh(): JSONObject {
+            val session = getOrCreate(onBackoff)
+            return try {
                 fetchHomeFeed(session, onBackoff)
             } catch (error: ApiStatus) {
                 if (error.code != 467 && error.code != 401) throw error
-                clearSessionOnly()
-                session = getOrCreate(onBackoff)
-                fetchHomeFeed(session, onBackoff)
+                clearSessionOnly(session)
+                fetchHomeFeed(getOrCreate(onBackoff), onBackoff)
             }
-            return session to feed
         }
 
-        var (_, feed) = try {
+        val feed = try {
             fetchWithSessionRefresh()
         } catch (error: IOException) {
             if (error is ApiStatus) throw error
             fetchWithSessionRefresh()
         }
-        val savedLocation = savedWeatherLocation()
-        if (feed.optJSONObject("weather") == null && savedLocation.isNotBlank()) {
-            runCatching {
-                val active = getOrCreate(onBackoff)
-                postWeather(active, savedLocation, savedWeatherLabel().takeIf { it.isNotBlank() })
-                feed = fetchHomeFeed(active, onBackoff)
-            }
-        }
         return feed.homeFeedData(ServerExperiments.pending(appContext).contains(ServerExperiment.HOME_TABS.key))
     }
 
-    @Synchronized
     fun searchWeatherLocations(query: String): List<WeatherLocationResult> {
         val clean = query.trim()
         if (clean.length < 2) return emptyList()
@@ -243,7 +240,7 @@ internal class HomeSessionClient(context: Context, private val executor: GeckoWe
             apiRequest(appContext, executor, "/api/weather/search", body)
         } catch (error: ApiStatus) {
             if (error.code != 467 && error.code != 401) throw error
-            clearSessionOnly()
+            clearSessionOnly(session)
             val fresh = getOrCreate()
             apiRequest(appContext, executor, "/api/weather/search", JSONObject().put("id", fresh.id).put("token", fresh.token).put("query", clean))
         }
@@ -256,18 +253,17 @@ internal class HomeSessionClient(context: Context, private val executor: GeckoWe
         }
     }
 
-    @Synchronized
-    fun updateWeather(location: String, label: String? = null): WeatherInfo {
+    fun updateWeather(location: String, label: String? = null, onBackoff: ((Int) -> Unit)? = null): WeatherInfo {
         val clean = location.trim()
         if (clean.isEmpty()) throw IOException("Location required")
         val cleanLabel = label?.trim()?.takeIf { it.isNotEmpty() }
-        val session = getOrCreate()
+        val session = getOrCreate(onBackoff)
         val response = try {
-            postWeather(session, clean, cleanLabel)
+            postWeather(session, clean, cleanLabel, onBackoff)
         } catch (error: ApiStatus) {
             if (error.code != 467 && error.code != 401) throw error
-            clearSessionOnly()
-            postWeather(getOrCreate(), clean, cleanLabel)
+            clearSessionOnly(session)
+            postWeather(getOrCreate(onBackoff), clean, cleanLabel, onBackoff)
         }
         preferences.edit()
             .putString("weather_location", clean)
@@ -277,7 +273,11 @@ internal class HomeSessionClient(context: Context, private val executor: GeckoWe
             ?: throw IOException("Invalid weather response")
     }
 
-    private fun clearSessionOnly() {
+    @Synchronized
+    private fun clearSessionOnly(session: HomeCredentials) {
+        if (preferences.getString("id", null) != session.id ||
+            preferences.getString("token", null) != session.token
+        ) return
         preferences.edit()
             .remove("id")
             .remove("token")
@@ -305,10 +305,11 @@ internal class HomeSessionClient(context: Context, private val executor: GeckoWe
                 BrowserNetwork.fetchBlocking(executor, request, GeckoWebExecutor.FETCH_FLAGS_NO_REDIRECTS, 10_000L)
             }.getOrNull()
         }
-        val first = postImage(getOrCreate()) ?: return null
+        val session = getOrCreate()
+        val first = postImage(session) ?: return null
         if (first.statusCode == 467 || first.statusCode == 401) {
             first.body?.let { runCatching { it.close() } }
-            clearSessionOnly()
+            clearSessionOnly(session)
             return postImage(getOrCreate())
         }
         return first
@@ -322,13 +323,16 @@ internal class HomeSessionClient(context: Context, private val executor: GeckoWe
         onBackoff = onBackoff
     )
 
-    private fun postWeather(session: HomeCredentials, location: String, label: String?) = apiRequest(
+    private fun postWeather(
+        session: HomeCredentials, location: String, label: String?, onBackoff: ((Int) -> Unit)?
+    ) = apiRequest(
         appContext,
         executor,
         "/api/weather",
         JSONObject().put("id", session.id).put("token", session.token).put("location", location).apply {
             if (label != null) put("label", label)
-        }
+        },
+        onBackoff = onBackoff
     )
 }
 
@@ -342,6 +346,7 @@ internal enum class ServerExperiment(val key: String) {
     ENHANCED_DOWNLOADS("enhanced_downloads"),
     CONNECTION_INFO_ICON("connection_info_icon"),
     WEATHER_LOADING_PLACEHOLDER("weather_loading_placeholder"),
+    WEATHER_DETAILS("weather_details"),
     TAB_THUMBNAILS("tab_thumbnails"),
     CONTEXT_MENU_ACTIONS("context_menu_actions"),
     HOME_TABS("home_tabs")

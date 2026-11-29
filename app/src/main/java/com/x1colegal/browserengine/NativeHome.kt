@@ -2,8 +2,11 @@ package com.x1colegal.browserengine
 
 import android.content.Context
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -13,6 +16,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -29,9 +36,13 @@ import androidx.compose.material.icons.filled.WaterDrop
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -43,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -74,7 +86,20 @@ internal data class WeatherInfo(
     val isDay: Boolean,
     val condition: String,
     val icon: String,
-    val updatedAt: String
+    val updatedAt: String,
+    val details: List<Pair<String, String>>,
+    val daily: List<WeatherDay>
+)
+
+@Immutable
+internal data class WeatherDay(
+    val date: String,
+    val highC: Double,
+    val lowC: Double,
+    val condition: String,
+    val icon: String,
+    val precipitationChance: Int?,
+    val details: List<Pair<String, String>>
 )
 
 @Immutable
@@ -99,8 +124,68 @@ internal fun JSONObject.toWeatherInfo(): WeatherInfo? {
         isDay = optBoolean("is_day", true),
         condition = optString("condition").ifBlank { "Weather" },
         icon = optString("icon").ifBlank { "cloudy" },
-        updatedAt = optString("updated_at")
+        updatedAt = optString("updated_at"),
+        details = optJSONObject("details")?.weatherDetailRows().orEmpty(),
+        daily = optJSONObject("details")?.weatherDays().orEmpty()
     )
+}
+
+private fun JSONObject.weatherDays(): List<WeatherDay> {
+    val days = optJSONArray("daily") ?: return emptyList()
+    return (0 until days.length()).mapNotNull { index ->
+        val day = days.optJSONObject(index) ?: return@mapNotNull null
+        val date = day.optString("date").takeIf { it.matches(Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")) }
+            ?: return@mapNotNull null
+        val high = day.optDouble("high_c")
+        val low = day.optDouble("low_c")
+        if (!high.isFinite() || !low.isFinite()) return@mapNotNull null
+        WeatherDay(date, high, low, day.optString("condition"), day.optString("icon"),
+            day.optInt("precipitation_chance", -1).takeIf { it in 0..100 }, day.dailyDetailRows())
+    }
+}
+
+private fun JSONObject.dailyDetailRows(): List<Pair<String, String>> = buildList {
+    fun metric(label: String, key: String, format: String) {
+        optDouble(key).takeIf { it.isFinite() }?.let { add(label to String.format(format, it)) }
+    }
+    metric("High", "high_c", "%.1f°C")
+    metric("Low", "low_c", "%.1f°C")
+    metric("Feels-like high", "feels_high_c", "%.1f°C")
+    metric("Feels-like low", "feels_low_c", "%.1f°C")
+    metric("Chance of precipitation", "precipitation_chance", "%.0f%%")
+    metric("Expected precipitation", "precipitation_mm", "%.1f mm")
+    metric("Precipitation duration", "precipitation_hours", "%.1f h")
+    metric("Maximum wind speed", "wind_max_kmh", "%.0f km/h")
+    metric("Maximum gust", "wind_gust_kmh", "%.0f km/h")
+    metric("Wind direction", "wind_direction_deg", "%.0f°")
+    metric("Maximum UV index", "uv_index", "%.1f")
+    metric("Mean humidity", "humidity", "%.0f%%")
+    for (key in listOf("sunrise", "sunset")) {
+        val time = optString(key).substringAfter('T', "").take(5)
+        if (time.isNotBlank()) add((if (key == "sunrise") "Sunrise" else "Sunset") to time)
+    }
+    optDouble("sunshine_seconds").takeIf { it.isFinite() }?.let {
+        add("Sunshine" to String.format("%.1f h", it / 3600.0))
+    }
+}
+
+private fun JSONObject.weatherDetailRows(): List<Pair<String, String>> = buildList {
+    fun metric(label: String, key: String, format: String) {
+        optDouble(key).takeIf { it.isFinite() }?.let { add(label to String.format(format, it)) }
+    }
+    metric("High today", "high_c", "%.1f°C")
+    metric("Low today", "low_c", "%.1f°C")
+    metric("Precipitation chance today", "precipitation_chance", "%.0f%%")
+    for (key in listOf("sunrise", "sunset")) {
+        val time = optString(key).substringAfter('T', "").take(5)
+        if (time.isNotBlank()) add((if (key == "sunrise") "Sunrise" else "Sunset") to time)
+    }
+    metric("Wind direction", "wind_direction_deg", "%.0f°")
+    metric("Wind gusts", "wind_gust_kmh", "%.0f km/h")
+    metric("Dew point", "dew_point_c", "%.1f°C")
+    optDouble("visibility_m").takeIf { it.isFinite() }?.let {
+        add("Visibility" to String.format("%.1f km", it / 1000))
+    }
 }
 
 internal fun JSONObject.homeFeedData(useDynamicTabs: Boolean = false): HomeFeedData =
@@ -206,6 +291,8 @@ internal fun NativeHomeScreen(
     savedLocation: String,
     weatherUpdating: Boolean,
     weatherError: String?,
+    weatherBackoffSeconds: Int,
+    openWeatherDetails: (() -> Unit)?,
     weatherLoadingPlaceholder: Boolean,
     backoffSeconds: Int,
     loading: Boolean,
@@ -296,6 +383,8 @@ internal fun NativeHomeScreen(
                     loading = weatherLoadingPlaceholder && (loading || weatherUpdating),
                     updating = weatherUpdating,
                     error = weatherError,
+                    backoffSeconds = weatherBackoffSeconds,
+                    onDetails = openWeatherDetails.takeIf { weather != null },
                     onRefresh = refreshWeather,
                     onEdit = {
                         locationInput = weather?.location ?: ""
@@ -417,16 +506,9 @@ internal fun NativeHomeScreen(
 }
 
 @Composable
-private fun WeatherCard(
-    weather: WeatherInfo?,
-    loading: Boolean,
-    updating: Boolean,
-    error: String?,
-    onRefresh: () -> Unit,
-    onEdit: () -> Unit
-) {
+private fun weatherAppearance(weather: WeatherInfo?): Triple<Color, Color, androidx.compose.ui.graphics.vector.ImageVector> {
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val (bgColor, accentColor, icon) = when (weather?.icon) {
+    return when (weather?.icon) {
         "clear" -> if (weather.isDay) {
             Triple(
                 if (isDark) Color(0xFF332600) else Color(0xFFFFF4D1),
@@ -472,6 +554,264 @@ private fun WeatherCard(
         )
     }
 
+}
+
+@Composable
+internal fun WeatherDetailsScreen(
+    weather: WeatherInfo?,
+    updating: Boolean,
+    backoffSeconds: Int,
+    error: String?,
+    refresh: () -> Unit
+) {
+    var entered by remember { mutableStateOf(false) }
+    val entrance by animateFloatAsState(if (entered) 1f else 0f, tween(320), label = "Weather entrance")
+    LaunchedEffect(Unit) { entered = true }
+    var selectedDate by rememberSaveable(weather?.location) { mutableStateOf<String?>(null) }
+    val days = weather?.daily.orEmpty()
+    val selectedDay = days.firstOrNull { it.date == selectedDate } ?: days.firstOrNull()
+    val isToday = selectedDay == days.firstOrNull()
+    val sky = if (isToday || selectedDay == null) weather
+        else weather?.copy(icon = selectedDay.icon, isDay = true)
+    val (_, _, icon) = weatherAppearance(sky)
+    val metrics = if (!isToday && selectedDay != null) selectedDay.details else weather?.let { info ->
+        buildList {
+            info.precipitationMm?.let { add("Current precipitation" to String.format("%.1f mm", it)) }
+            info.windKmh?.let { add("Wind speed" to String.format("%.0f km/h", it)) }
+            info.humidity?.let { add("Humidity" to "$it%") }
+            info.pressureHpa?.let { add("Pressure" to String.format("%.0f hPa", it)) }
+            info.cloudCover?.let { add("Cloud cover" to "$it%") }
+            addAll(info.details.filter { (label, _) -> label != "High today" && label != "Low today" })
+            selectedDay?.details.orEmpty().forEach { row ->
+                if (row.first != "High" && row.first != "Low" && none { it.first == row.first }) add(row)
+            }
+        }
+    }.orEmpty()
+    val highLow = if (selectedDay != null) String.format("High %.0f°C  ·  Low %.0f°C", selectedDay.highC, selectedDay.lowC)
+        else weather?.details.orEmpty().mapNotNull { (label, value) ->
+        when (label) {
+            "High today" -> "High $value"
+            "Low today" -> "Low $value"
+            else -> null
+        }
+    }.joinToString("  ·  ")
+    val foreground = Color(0xFFF5F8FF)
+    val secondary = foreground.copy(alpha = 0.82f)
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        WeatherBackdrop(sky, Modifier.matchParentSize())
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(146.dp),
+            modifier = Modifier.widthIn(max = 840.dp).fillMaxSize().graphicsLayer {
+                alpha = entrance
+                translationY = (1f - entrance) * 20.dp.toPx()
+            },
+            contentPadding = PaddingValues(start = 20.dp, top = 20.dp, end = 20.dp, bottom = 28.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Spacer(Modifier.size(48.dp))
+                        Text(
+                            weather?.location ?: "Weather",
+                            Modifier.weight(1f),
+                            color = foreground,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                            style = MaterialTheme.typography.headlineSmall
+                        )
+                        FilledTonalIconButton(
+                            onClick = refresh,
+                            enabled = !updating,
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = Color.White.copy(alpha = 0.17f),
+                                contentColor = foreground
+                            )
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Refresh weather")
+                        }
+                    }
+                    if (weather != null) {
+                        if (!isToday && selectedDay != null) {
+                            Text(selectedDay.date, color = secondary, style = MaterialTheme.typography.titleMedium)
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(18.dp)
+                        ) {
+                            Text(
+                                String.format("%.0f°", if (isToday) weather.temperatureC else selectedDay?.highC ?: weather.temperatureC),
+                                color = foreground,
+                                style = MaterialTheme.typography.displayLarge.copy(fontSize = 88.sp, lineHeight = 94.sp)
+                            )
+                            Icon(icon, contentDescription = null, tint = foreground, modifier = Modifier.size(56.dp))
+                        }
+                        Text(
+                            if (isToday) weather.condition else selectedDay?.condition.orEmpty(),
+                            color = foreground,
+                            style = MaterialTheme.typography.titleLarge
+                        )
+                        if (highLow.isNotEmpty()) Text(highLow, color = secondary, style = MaterialTheme.typography.bodyLarge)
+                        if (isToday) weather.feelsLikeC?.let {
+                            Text(String.format("Feels like %.1f°C", it), color = secondary, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                    if (updating) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp), color = foreground)
+                        Text(if (backoffSeconds > 0) "Waiting ${backoffSeconds}s…" else "Loading weather…", color = foreground)
+                    }
+                    error?.let { Text(it, color = Color(0xFFFFDAD6)) }
+                }
+            }
+            if (days.isNotEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    WeatherForecast(days, selectedDay?.date, foreground, secondary) { day ->
+                        selectedDate = day.date
+                    }
+                }
+            }
+            items(metrics, key = { it.first }) { (label, value) ->
+                val shape = when (label) {
+                    "Wind speed", "Pressure" -> RoundedCornerShape(percent = 38)
+                    "Humidity", "Visibility" -> RoundedCornerShape(topStart = 30.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 30.dp)
+                    else -> RoundedCornerShape(20.dp)
+                }
+                Surface(shape = shape, color = Color(0xFF10192D).copy(alpha = 0.82f)) {
+                    Column(Modifier.fillMaxWidth().heightIn(min = 102.dp).padding(16.dp)) {
+                        Text(label, style = MaterialTheme.typography.labelLarge, color = secondary)
+                        Spacer(Modifier.height(8.dp))
+                        Text(value, style = MaterialTheme.typography.headlineSmall, color = foreground)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WeatherForecast(
+    days: List<WeatherDay>,
+    selectedDate: String?,
+    foreground: Color,
+    secondary: Color,
+    onDaySelected: (WeatherDay) -> Unit
+) {
+    val dateFormat = remember { java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US) }
+    val dayFormat = remember { java.text.SimpleDateFormat("EEE", java.util.Locale.ENGLISH) }
+    Surface(shape = RoundedCornerShape(24.dp), color = Color(0xFF10192D).copy(alpha = 0.82f)) {
+        Column(Modifier.fillMaxWidth().padding(vertical = 16.dp)) {
+            Text(
+                "${days.size}-day forecast", Modifier.padding(horizontal = 16.dp),
+                color = foreground, style = MaterialTheme.typography.titleMedium
+            )
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                days.forEachIndexed { index, day ->
+                    val label = if (index == 0) "Today" else
+                        runCatching { dateFormat.parse(day.date)?.let(dayFormat::format) }.getOrNull() ?: day.date
+                    val icon = when (day.icon) {
+                        "clear" -> Icons.Default.WbSunny
+                        "rain" -> Icons.Default.WaterDrop
+                        "storm" -> Icons.Default.Thunderstorm
+                        "snow" -> Icons.Default.AcUnit
+                        "fog" -> Icons.Default.Dehaze
+                        else -> Icons.Default.Cloud
+                    }
+                    Surface(
+                        onClick = { onDaySelected(day) },
+                        color = Color.White.copy(alpha = if (selectedDate == day.date) 0.22f else 0.08f),
+                        shape = MaterialTheme.shapes.large
+                    ) {
+                        Column(
+                            Modifier.width(76.dp).padding(vertical = 12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(label, color = foreground, style = MaterialTheme.typography.labelMedium)
+                            Icon(icon, contentDescription = day.condition, tint = if (day.icon == "clear") Color(0xFFFFD080) else foreground)
+                            Text(String.format("%.0f°", day.highC), color = foreground)
+                            Text(String.format("%.0f°", day.lowC), color = secondary)
+                            day.precipitationChance?.let {
+                                Text("$it%", color = Color(0xFFA9D9FC), style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WeatherBackdrop(weather: WeatherInfo?, modifier: Modifier) {
+    val condition = weather?.icon
+    val night = weather?.isDay == false
+    val (top, bottom, glow) = when {
+        condition == "storm" -> Triple(Color(0xFF423B67), Color(0xFF141426), Color(0xFFAF7DE3))
+        condition == "rain" -> Triple(Color(0xFF315773), Color(0xFF111C2D), Color(0xFF6AAAC8))
+        condition == "snow" || condition == "fog" -> Triple(Color(0xFF526D86), Color(0xFF192737), Color(0xFFB2D4E9))
+        night -> Triple(Color(0xFF252A63), Color(0xFF171D43), Color(0xFF9EA8F2))
+        condition == "clear" -> Triple(Color(0xFF22649B), Color(0xFF142840), Color(0xFFFFC776))
+        else -> Triple(Color(0xFF3F607A), Color(0xFF182438), Color(0xFFACCDE5))
+    }
+    Canvas(modifier.background(Brush.verticalGradient(listOf(top, bottom)))) {
+        val width = size.width
+        val height = size.height
+        drawCircle(
+            brush = Brush.radialGradient(
+                listOf(glow.copy(alpha = 0.46f), Color.Transparent),
+                center = Offset(width * 0.78f, height * 0.15f),
+                radius = width * 0.56f
+            ),
+            radius = width * 0.56f,
+            center = Offset(width * 0.78f, height * 0.15f)
+        )
+        if (condition in listOf("cloudy", "rain", "storm", "fog", "snow")) {
+            for (index in 0..2) {
+                drawOval(
+                    color = glow.copy(alpha = 0.08f),
+                    topLeft = Offset(-width * (0.44f - index * 0.15f), height * (0.31f + index * 0.095f)),
+                    size = Size(width * 1.58f, height * 0.19f)
+                )
+            }
+        }
+        if (condition == "rain" || condition == "storm") {
+            repeat(24) { index ->
+                val x = width * ((index * 37 % 100) / 100f)
+                val y = height * ((index * 23 % 100) / 100f)
+                drawLine(glow.copy(alpha = 0.23f), Offset(x, y), Offset(x - 6.dp.toPx(), y + 18.dp.toPx()), 1.dp.toPx())
+            }
+        } else if (night || condition == "snow") {
+            repeat(22) { index ->
+                val x = width * ((index * 37 % 100) / 100f)
+                val y = height * ((index * 23 % 100) / 100f)
+                drawCircle(foregroundSparkle, (1 + index % 3).dp.toPx() / 2, Offset(x, y))
+            }
+        }
+    }
+}
+
+private val foregroundSparkle = Color(0x88E5F2FF)
+
+@Composable
+private fun WeatherCard(
+    weather: WeatherInfo?,
+    loading: Boolean,
+    updating: Boolean,
+    error: String?,
+    backoffSeconds: Int,
+    onDetails: (() -> Unit)?,
+    onRefresh: () -> Unit,
+    onEdit: () -> Unit
+) {
+    val (bgColor, accentColor, icon) = weatherAppearance(weather)
+
     Card(
         modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
         colors = CardDefaults.cardColors(containerColor = bgColor)
@@ -492,6 +832,7 @@ private fun WeatherCard(
                     )
                     Text(
                         when {
+                            backoffSeconds > 0 -> "Waiting ${backoffSeconds}s…"
                             showLoading -> "Loading Weather, Please Wait"
                             error != null -> error
                             else -> "Set your city to view local weather."
@@ -506,7 +847,8 @@ private fun WeatherCard(
                 }
             }
         } else {
-            Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            val detailsClick = if (onDetails == null) Modifier else Modifier.clickable(onClick = onDetails)
+            Column(Modifier.fillMaxWidth().then(detailsClick).padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -541,6 +883,9 @@ private fun WeatherCard(
                     weather.windKmh?.let { WeatherStat("Wind", "${String.format("%.0f", it)} km/h") }
                     weather.pressureHpa?.let { WeatherStat("Pressure", "${String.format("%.0f", it)} hPa") }
                     weather.cloudCover?.let { WeatherStat("Clouds", "$it%") }
+                }
+                if (backoffSeconds > 0) {
+                    Text("Waiting ${backoffSeconds}s…", style = MaterialTheme.typography.bodySmall)
                 }
                 if (error != null) {
                     Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)

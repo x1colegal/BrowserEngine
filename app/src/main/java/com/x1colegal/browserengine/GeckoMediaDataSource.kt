@@ -67,7 +67,7 @@ internal class GeckoMediaDataSource(
         request.header("User-Agent", userAgent)
         request.header("Accept-Encoding", "identity")
         referer?.toHttpUriOrNull()?.let { origin ->
-            if (origin.host == target.host && origin.scheme == target.scheme && origin.port == target.port) {
+            if (origin.httpOriginKey() == target.httpOriginKey()) {
                 request.referrer(origin.buildUpon().fragment(null).build().toString())
             }
         }

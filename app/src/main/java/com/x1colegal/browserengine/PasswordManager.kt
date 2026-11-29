@@ -41,7 +41,7 @@ internal object PasswordManager {
         val host = domain.trim().lowercase()
         if (host.isBlank()) return emptyList()
         return loadAll(context).filter {
-            val savedHost = (it.origin.toHttpUriOrNull()?.host ?: it.origin).trim().lowercase()
+            val savedHost = (it.origin.toHttpUriOrNull()?.httpHost ?: it.origin).trim().lowercase()
             if (savedHost.isBlank()) false
             else savedHost == host ||
                 (host.contains('.') && savedHost.endsWith(".$host")) ||

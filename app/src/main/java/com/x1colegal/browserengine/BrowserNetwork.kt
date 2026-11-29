@@ -219,15 +219,43 @@ internal object BrowserNetwork {
     }
 }
 
+// Older Android Uri implementations split the authority at a colon inside IPv6 literals.
+internal val Uri.httpHost: String?
+    get() {
+        val authority = encodedAuthority?.substringAfterLast('@') ?: return null
+        if (!authority.startsWith('[')) return host
+        val end = authority.indexOf(']')
+        return authority.takeIf { end > 1 }?.substring(0, end + 1)?.let(Uri::decode)
+    }
+
+internal val Uri.httpPort: Int
+    get() {
+        val authority = encodedAuthority?.substringAfterLast('@') ?: return -1
+        if (!authority.startsWith('[')) return port
+        val end = authority.indexOf(']')
+        if (end < 0 || authority.getOrNull(end + 1) != ':') return -1
+        return authority.substring(end + 2).toIntOrNull() ?: -1
+    }
+
+internal fun String.normalizedHost(): String {
+    val host = trim().removePrefix("[").removeSuffix("]").lowercase()
+    if (':' !in host || host.any { it !in "0123456789abcdef:." }) return host
+    return runCatching { java.net.InetAddress.getByName(host).hostAddress }.getOrNull() ?: host
+}
+
+internal fun Uri.httpOriginKey(): String? {
+    val host = httpHost?.normalizedHost() ?: return null
+    val scheme = scheme?.lowercase() ?: return null
+    val port = httpPort.takeIf { it != -1 } ?: if (scheme == "https") 443 else 80
+    return "$scheme://[$host]:$port"
+}
+
 internal fun String.toHttpUriOrNull(): Uri? = Uri.parse(this).takeIf { uri ->
     (uri.scheme.equals("http", true) || uri.scheme.equals("https", true)) &&
-        !uri.host.isNullOrBlank()
+        !uri.httpHost.isNullOrBlank()
 }
 
 internal fun String.sameOriginAs(other: String): Boolean {
-    val a = toHttpUriOrNull() ?: return false
-    val b = other.toHttpUriOrNull() ?: return false
-    return a.scheme.equals(b.scheme, ignoreCase = true) &&
-        a.host.equals(b.host, ignoreCase = true) &&
-        a.port == b.port
+    val a = toHttpUriOrNull()?.httpOriginKey() ?: return false
+    return a == other.toHttpUriOrNull()?.httpOriginKey()
 }

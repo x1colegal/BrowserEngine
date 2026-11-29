@@ -122,7 +122,17 @@ class PipActivity : Activity() {
 
             PlaybackPreferences.load(this)
             val renderersFactory = PlaybackPreferences.createRenderersFactory(this)
-            val exo = ExoPlayer.Builder(this, renderersFactory).build().apply {
+            val builder = ExoPlayer.Builder(this, renderersFactory)
+            if (url.toHttpUriOrNull() != null) {
+                val executor = org.mozilla.geckoview.GeckoWebExecutor(BrowserRuntime.get(applicationContext))
+                val agent = intent.getStringExtra("userAgent") ?: BrowserNetwork.agent(false)
+                val referer = intent.getStringExtra("referer")
+                val dataSource = com.google.android.exoplayer2.upstream.DataSource.Factory {
+                    GeckoMediaDataSource(executor, agent, referer)
+                }
+                builder.setMediaSourceFactory(com.google.android.exoplayer2.source.DefaultMediaSourceFactory(dataSource))
+            }
+            val exo = builder.build().apply {
                 setMediaItem(
                     MediaItem.Builder()
                         .setUri(url)
