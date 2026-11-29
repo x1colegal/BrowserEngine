@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0
+
+- Add single and multiple file uploads through the Android file picker.
+- Add Forward navigation through Server Experiments. The Home screen participates in tab history, and Back returns to the source tab when the current tab has no earlier page.
+- Stop outgoing web playback and clear stale loading indicators when moving through history.
+
 ## 2.12
 
 - Close web picture-in-picture when reloading its source page to prevent a frozen video window.

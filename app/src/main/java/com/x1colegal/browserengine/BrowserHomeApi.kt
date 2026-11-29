@@ -336,6 +336,7 @@ internal enum class ServerExperiment(val key: String) {
     NATIVE_HOME("native_home"),
     CERTIFICATE_DETAILS("certificate_details"),
     CERTIFICATE_WARNING("certificate_warning"),
+    FORWARD_NAVIGATION("forward_navigation"),
     COMPACT_TAB_CARDS("compact_tab_cards"),
     INCOGNITO_MODE("incognito_mode"),
     ENHANCED_DOWNLOADS("enhanced_downloads"),

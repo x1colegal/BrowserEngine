@@ -146,6 +146,11 @@ class MainActivity : ComponentActivity() {
         pendingDownloadPermissionCallback?.invoke(granted)
         pendingDownloadPermissionCallback = null
     }
+    private val uploadPickerLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        browser.filePicker.deliver(result.resultCode, result.data)
+    }
     private var pendingExperiments by mutableStateOf<Set<String>>(emptySet())
     private var activeExperiments by mutableStateOf<Set<String>>(emptySet())
     private var discontinued by mutableStateOf(false)
@@ -242,6 +247,7 @@ class MainActivity : ComponentActivity() {
             homePresentation(activeExperiments),
             ServerExperiment.CERTIFICATE_WARNING.key in activeExperiments
         )
+        browser.filePicker.launchPicker = { uploadPickerLauncher.launch(it) }
         browser.customCertificateWarning = ServerExperiment.CERTIFICATE_WARNING.key in activeExperiments
         browser.setHomePresentation(homePresentation(activeExperiments))
         browser.downloads.permissionRequester = { callback ->
@@ -621,6 +627,7 @@ class MainActivity : ComponentActivity() {
         experimentPreferences.unregisterOnSharedPreferenceChangeListener(experimentListener)
         if (supportsPip) unregisterReceiver(pipControls)
         setNativePlayer(null)
+        browser.filePicker.launchPicker = null
         if (!isChangingConfigurations) browser.close()
         super.onDestroy()
     }
@@ -745,6 +752,8 @@ private fun readEnabledCiphers(preferences: SharedPreferences): Set<TlsCipherSui
         preferences.getBoolean(it.preference, it.enabledByDefault)
     }
 
+private const val HOME_HISTORY_URI = "resource://android/assets/home-history.html"
+
 private class BrowserTabs(
     context: Context,
     urls: List<String>,
@@ -759,6 +768,7 @@ private class BrowserTabs(
     val history = BrowserHistory.get(context)
     val homeClient = HomeSessionClient(context, executor)
     private val homeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val filePicker = BrowserFilePicker(context.applicationContext, homeScope)
     private val homeRequests = mutableMapOf<BrowserSession, kotlinx.coroutines.Job>()
     var nativeHomeSections by mutableStateOf<List<HomeSection>?>(null)
         private set
@@ -855,7 +865,7 @@ private class BrowserTabs(
         val tabId = nextTabId++
         val tab = BrowserSession(
             tabId, runtime, preferences, if (home) "" else url, popup, parentTabId, downloads, history, executor,
-            incognito, { customCertificateWarning }
+            incognito, filePicker, { customCertificateWarning }, ::showHome
         ) {
             newTab(popup = true, parentTabId = tabId).session
         }
@@ -881,13 +891,17 @@ private class BrowserTabs(
     }
 
     fun openHome(tab: BrowserSession) {
-        homeRequests.remove(tab)?.cancel()
-        tab.home()
-        if (homePresentation == HomePresentation.NativeFeed) openNativeHome(tab)
+        tab.openHomeEntry()
+        showHome(tab)
     }
 
-    private fun openNativeHome(tab: BrowserSession) {
-        tab.showNativeHome()
+    private fun showHome(tab: BrowserSession) {
+        homeRequests.remove(tab)?.cancel()
+        tab.showHome(homePresentation == HomePresentation.NativeFeed)
+        if (homePresentation == HomePresentation.NativeFeed) loadNativeHome(tab)
+    }
+
+    private fun loadNativeHome(tab: BrowserSession) {
         tab.beginHomeLoading()
         homeBackoffSeconds = 0
         homeRequests[tab] = homeScope.launch {
@@ -1070,7 +1084,9 @@ private class BrowserSession(
     private val history: BrowserHistory,
     private val executor: GeckoWebExecutor,
     private val incognito: Boolean,
+    private val filePicker: BrowserFilePicker,
     private val useCustomCertificateWarning: () -> Boolean,
+    private val onHomeVisited: (BrowserSession) -> Unit,
     private val openPopup: () -> GeckoSession
 ) {
     var desktop by mutableStateOf(preferences.getBoolean("desktop", false))
@@ -1083,6 +1099,10 @@ private class BrowserSession(
         private set
     var canGoBack by mutableStateOf(false)
         private set
+    var canGoForward by mutableStateOf(false)
+        private set
+    private var pageLoading = false
+    private var homeEntryActive = false
     var security by mutableStateOf<JSONObject?>(null)
         private set
     private val originSecurity = mutableMapOf<String, JSONObject>()
@@ -1290,6 +1310,11 @@ private class BrowserSession(
                 return result
             }
 
+            override fun onFilePrompt(
+                session: GeckoSession,
+                prompt: GeckoSession.PromptDelegate.FilePrompt
+            ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> = filePicker.open(prompt)
+
             override fun onChoicePrompt(
                 session: GeckoSession,
                 prompt: GeckoSession.PromptDelegate.ChoicePrompt
@@ -1335,7 +1360,12 @@ private class BrowserSession(
                 session: GeckoSession, url: String?, perms: List<GeckoSession.PermissionDelegate.ContentPermission>,
                 hasUserGesture: Boolean
             ) {
-                if (session === this@BrowserSession.session && !nativeHome && url?.toHttpUriOrNull() != null) {
+                if (session !== this@BrowserSession.session) return
+                if (url == HOME_HISTORY_URI) {
+                    if (!homeEntryActive) onHomeVisited(this@BrowserSession)
+                    return
+                }
+                if (!homeEntryActive && url?.toHttpUriOrNull() != null) {
                     val changed = this@BrowserSession.url != url
                     this@BrowserSession.url = url
                     PasswordManager.activeSuggestions = emptyList()
@@ -1347,17 +1377,25 @@ private class BrowserSession(
             }
 
             override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
-                if (session === this@BrowserSession.session && !nativeHome) {
+                if (session === this@BrowserSession.session) {
                     this@BrowserSession.canGoBack = canGoBack
+                }
+            }
+
+            override fun onCanGoForward(session: GeckoSession, canGoForward: Boolean) {
+                if (session === this@BrowserSession.session) {
+                    this@BrowserSession.canGoForward = canGoForward
                 }
             }
 
             override fun onLoadRequest(
                 session: GeckoSession, request: GeckoSession.NavigationDelegate.LoadRequest
             ): GeckoResult<org.mozilla.geckoview.AllowOrDeny>? {
-                if (session !== this@BrowserSession.session || nativeHome) {
+                if (session !== this@BrowserSession.session) {
                     return GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.DENY)
                 }
+                if (request.uri == HOME_HISTORY_URI) return null
+                if (homeEntryActive) return GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.DENY)
                 if (request.target == GeckoSession.NavigationDelegate.TARGET_WINDOW_NEW) {
                     allowNewSession = request.hasUserGesture && !request.isRedirect
                     if (!allowNewSession) {
@@ -1439,6 +1477,7 @@ private class BrowserSession(
                     fullscreenAspect = Rational(16, 9)
                     security = security?.takeIf { it.optString("url").sameOriginAs(url) }
                     failure = null
+                    pageLoading = true
                     progress = 0
                 }
             }
@@ -1450,7 +1489,9 @@ private class BrowserSession(
             }
 
             override fun onProgressChange(session: GeckoSession, progress: Int) {
-                this@BrowserSession.progress = progress
+                if (session === this@BrowserSession.session && pageLoading) {
+                    this@BrowserSession.progress = progress
+                }
             }
 
             override fun onPageStop(session: GeckoSession, success: Boolean) {
@@ -1463,6 +1504,7 @@ private class BrowserSession(
                     history.recordSite(url, title, executor, incognito)
                 }
                 if (success) pendingNavigationUrls.clear()
+                pageLoading = false
                 progress = 100
                 if (success) {
                     attachedWebView?.post { captureThumbnail() }
@@ -1732,6 +1774,12 @@ private class BrowserSession(
         modeTrace++
         traceMode("switch desktop=$desktop targetHost=${target.toHttpUriOrNull()?.host} expectedUa=${BrowserNetwork.agent(desktop)}")
         preferences.edit().putBoolean("desktop", value).apply()
+        if (homeEntryActive && media == null) {
+            session.settings.setUserAgentMode(userAgentMode())
+            session.settings.setUserAgentOverride(BrowserNetwork.agent(desktop))
+            session.settings.setViewportMode(viewport())
+            return
+        }
         failure = null
         security = null
         replaceWebSession()
@@ -1791,6 +1839,7 @@ private class BrowserSession(
         firstDesktopPage = null
         pageCertificate = null
         rejectedCertificate = null
+        homeEntryActive = false
         nativeHome = false
         media = null
         failure = null
@@ -1808,6 +1857,7 @@ private class BrowserSession(
         firstDesktopPage = null
         pageCertificate = null
         rejectedCertificate = null
+        homeEntryActive = false
         nativeHome = false
         media = null
         failure = null
@@ -1835,6 +1885,7 @@ private class BrowserSession(
         firstDesktopPage = null
         pageCertificate = null
         rejectedCertificate = null
+        homeEntryActive = false
         nativeHome = false
         media = null
         failure = null
@@ -1861,12 +1912,7 @@ private class BrowserSession(
             return
         }
         if (url.isNotEmpty()) {
-            if (pipSession != null || pendingClonedPip) {
-                val source = session
-                cancelClonedPipRequest()
-                clearPipSession()
-                PlatformPip.exit(source)
-            }
+            stopWebPipForNavigation()
             failure = null
             security = null
             if (extensionReady) {
@@ -1875,9 +1921,34 @@ private class BrowserSession(
         }
     }
 
-    fun showNativeHome() {
-        nativeHome = true
-        replaceWebSession()
+    private fun stopWebPipForNavigation() {
+        if (pipSession == null && !pendingClonedPip) return
+        cancelClonedPipRequest()
+        clearPipSession()
+        PlatformPip.exit(session)
+    }
+
+    fun moveInHistory(forward: Boolean) {
+        if (forward && !canGoForward || !forward && !canGoBack) return
+        media = null
+        stopWebPipForNavigation()
+        sendWebPipAction("pause", false)
+        webMediaSession?.pause()
+        finishHomeLoading()
+        homeEntryActive = false
+        nativeHome = false
+        pageLoading = false
+        progress = 100
+        if (forward) session.goForward() else session.goBack()
+    }
+
+    fun openHomeEntry() {
+        if (homeEntryActive) return
+        stopWebPipForNavigation()
+        sendWebPipAction("pause", false)
+        webMediaSession?.pause()
+        session.stop()
+        session.loadUri(HOME_HISTORY_URI)
     }
 
     private fun replaceWebSession() {
@@ -1911,17 +1982,21 @@ private class BrowserSession(
         mediaChoice = null
         downloadChoice = null
         canGoBack = false
+        canGoForward = false
+        pageLoading = false
         progress = 100
         session.open(runtime)
         if (extensionReady) startInspector(inspector)
     }
 
-    fun home() {
-        nativeHome = false
+    fun showHome(useNativeFeed: Boolean) {
+        homeEntryActive = true
+        nativeHome = useNativeFeed
         finishHomeLoading()
         media = null
         pendingUrl = null
-        session.stop()
+        pageLoading = false
+        progress = 100
         modeChangeUrl = null
         pageCertificate = null
         rejectedCertificate = null
@@ -2413,7 +2488,7 @@ private fun BrowserContent(
             screen == Screen.Certificate -> screen = Screen.Connection
             screen != Screen.Browser -> screen = Screen.Browser
             media != null -> browser.media = null
-            browser.canGoBack -> browser.session.goBack()
+            browser.canGoBack -> browser.moveInHistory(forward = false)
             browser.closeOnBack && tabs.tabs.size > 1 -> tabs.closeTab(browser)
             else -> tabs.openHome(browser)
         }
@@ -2617,10 +2692,20 @@ private fun BrowserContent(
                                             onClick = { options = false; browser.setDesktopMode(!browser.desktop) }
                                         )
                                         DropdownMenuItem(
-                                            text = { Text("Back") }, enabled = media != null || browser.canGoBack,
+                                            text = { Text("Back") },
+                                            enabled = media != null || browser.canGoBack ||
+                                                browser.url.isNotEmpty() || (browser.closeOnBack && tabs.tabs.size > 1),
                                             leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) },
                                             onClick = { options = false; back() }
                                         )
+                                        if (ServerExperiment.FORWARD_NAVIGATION.key in activeExperiments) {
+                                            DropdownMenuItem(
+                                                text = { Text("Forward") },
+                                                enabled = browser.canGoForward,
+                                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowForward, null) },
+                                                onClick = { options = false; browser.moveInHistory(forward = true) }
+                                            )
+                                        }
                                     }
                                 }
                             }
