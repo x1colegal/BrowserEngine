@@ -929,7 +929,7 @@ private class BrowserTabs(
                         }
                     }.onFailure {
                         if (it is kotlinx.coroutines.CancellationException) throw it
-                        android.util.Log.e("BrowserHome", "Failed to load native home", it)
+                        android.util.Log.e("BrowserHome", "Failed to load native home: ${it.javaClass.simpleName}")
                     }.getOrNull()
                 }
                 if (homeRequests[tab] !== requestJob || !tabs.contains(tab) || !tab.nativeHome) return@launch
@@ -1545,8 +1545,8 @@ private class BrowserSession(
                 if (session === this@BrowserSession.session && !nativeHome && url.toHttpUriOrNull() != null) {
                     rejectedCertificate = null
                     modePageStarted = true
-                    traceConnection("start host=${url.toHttpUriOrNull()?.httpHost}")
-                    traceMode("pageStart host=${url.toHttpUriOrNull()?.httpHost}")
+                    traceConnection("start")
+                    traceMode("pageStart")
                     this@BrowserSession.url = url
                     PasswordManager.activeSuggestions = emptyList()
                     title = ""
@@ -1584,8 +1584,8 @@ private class BrowserSession(
                     return
                 }
                 if (nativeHome) return
-                traceConnection("stop host=${url.toHttpUriOrNull()?.httpHost} success=$success hasReport=${securityFor(url) != null}")
-                traceMode("pageStop success=$success host=${url.toHttpUriOrNull()?.httpHost} hasInspectorReport=${security != null}")
+                traceConnection("stop success=$success hasReport=${securityFor(url) != null}")
+                traceMode("pageStop success=$success hasInspectorReport=${security != null}")
                 if (success && modePageStarted && desktop && mobilePageUrl != null && firstDesktopPage == null) {
                     firstDesktopPage = url.substringBefore('#')
                 }
@@ -1695,27 +1695,25 @@ private class BrowserSession(
                     if (session !== inspectedSession || nativeHome || message !is JSONObject) return null
                     if (message.optString("event") == "pageshow") {
                         traceConnection(
-                            "pageshow host=${message.optString("host")} path=${message.optString("path").take(240)} protocol=${message.optString("nextHopProtocol")} " +
+                            "pageshow protocol=${message.optString("nextHopProtocol")} " +
                                 "serviceWorker=${message.optBoolean("serviceWorker")}"
                         )
                         traceMode(
-                            "pageshow host=${message.optString("host")} jsUa=${message.optString("userAgent")} " +
+                            "pageshow jsUa=${message.optString("userAgent")} " +
                                 "width=${message.optInt("width")} screenWidth=${message.optInt("screenWidth")} " +
                                 "viewport=${message.optString("viewport")} protocol=${message.optString("nextHopProtocol")} " +
                                 "serviceWorker=${message.optBoolean("serviceWorker")} workerStart=${message.optDouble("workerStart", 0.0)}"
                         )
                     } else {
                         traceConnection(
-                            "${message.optString("event").ifBlank { "report" }} host=${message.optString("url").toHttpUriOrNull()?.httpHost} " +
-                                "path=${message.optString("url").toHttpUriOrNull()?.encodedPath.orEmpty().take(240)} " +
+                            "${message.optString("event").ifBlank { "report" }} " +
                                 "redirects=${message.optInt("redirects")} status=${message.optInt("statusCode").takeIf { it > 0 } ?: "unknown"} " +
                                 "events=${message.optJSONArray("stages")} http=${message.optString("http")} " +
                                 "tls=${message.optString("tls")} hasIp=${message.optString("ip").isNotEmpty()} " +
                                 "fromCache=${message.optBoolean("fromCache")}"
                         )
                         traceMode(
-                            "request host=${message.optString("url").toHttpUriOrNull()?.httpHost} " +
-                                "requestUa=${message.optString("requestUserAgent")} http=${message.optString("http")} " +
+                            "request requestUa=${message.optString("requestUserAgent")} http=${message.optString("http")} " +
                                 "tls=${message.optString("tls")} hasIp=${message.optString("ip").isNotEmpty()} " +
                                 "fromCache=${message.optBoolean("fromCache")}"
                         )
@@ -1879,7 +1877,7 @@ private class BrowserSession(
         firstDesktopPage = null
         desktop = value
         modeTrace++
-        traceMode("switch desktop=$desktop targetHost=${target.toHttpUriOrNull()?.httpHost} expectedUa=${BrowserNetwork.agent(desktop)}")
+        traceMode("switch desktop=$desktop expectedUa=${BrowserNetwork.agent(desktop)}")
         preferences.edit().putBoolean("desktop", value).apply()
         if (homeEntryActive && media == null) {
             session.settings.setUserAgentMode(userAgentMode())
@@ -1902,7 +1900,7 @@ private class BrowserSession(
         modeChangeUrl = null
         modePageStarted = false
         url = target
-        traceMode("attached host=${target.toHttpUriOrNull()?.httpHost} userAgentMode=${session.settings.userAgentMode} viewportMode=${session.settings.viewportMode} override=${session.settings.userAgentOverride}")
+        traceMode("attached userAgentMode=${session.settings.userAgentMode} viewportMode=${session.settings.viewportMode} override=${session.settings.userAgentOverride}")
         session.load(GeckoSession.Loader().uri(target).flags(GeckoSession.LOAD_FLAGS_BYPASS_CACHE))
     }
 
@@ -3814,7 +3812,7 @@ private fun CertificateName(name: android.net.http.SslCertificate.DName) {
                             selectBestTracks(this@apply, current)
                         }
                         override fun onPlayerError(error: PlaybackException) {
-                            android.util.Log.e("BrowserEngine", "ExoPlayer playback failed", error)
+                            android.util.Log.e("BrowserEngine", "ExoPlayer playback failed: ${error.errorCodeName}")
                             failure = generateSequence(error as Throwable) { it.cause }
                                 .filterIsInstance<MediaRangeRequiredException>().firstOrNull()?.message
                                 ?: error.errorCodeName

@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.4
+
+- Load up to six Home thumbnails concurrently, share in-progress requests, and remove off-screen cards from the download queue.
+- Retry failed Home image requests once and keep site addresses and paths out of BrowserEngine diagnostic logs.
+- Add Games and Today in History to the dynamic Home feed. Improve thumbnail handling across feeds on the server.
+
 ## 3.3
 
 - Keep the HTTP cache enabled by default and configure it independently of service workers.

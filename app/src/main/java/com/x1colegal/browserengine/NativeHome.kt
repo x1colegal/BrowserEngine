@@ -960,7 +960,7 @@ private fun rememberRemoteImageState(
         if (image == null) {
             loading = true
             try {
-                image = withContext(Dispatchers.IO) { HomeImageLoader.fetch(executor, url, sessionClient) }
+                image = HomeImageLoader.load(executor, url, sessionClient)
             } finally {
                 loading = false
             }

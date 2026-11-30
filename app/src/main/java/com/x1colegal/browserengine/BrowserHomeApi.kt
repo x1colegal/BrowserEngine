@@ -14,7 +14,15 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import org.mozilla.geckoview.GeckoWebExecutor
@@ -115,15 +123,60 @@ private fun apiRequest(
 }
 
 internal object HomeImageLoader {
-    private val cache = LruCache<String, ImageBitmap>(32)
+    private val cache = LruCache<String, ImageBitmap>(64)
+    private val requests = mutableMapOf<String, Deferred<ImageBitmap?>>()
+    private val imageScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val downloadSlots = Semaphore(6)
 
     fun cached(url: String): ImageBitmap? = cache.get(url)
 
-    fun fetch(executor: GeckoWebExecutor, url: String, sessionClient: HomeSessionClient? = null): ImageBitmap? {
+    suspend fun load(executor: GeckoWebExecutor, url: String, sessionClient: HomeSessionClient): ImageBitmap? {
+        val active = synchronized(requests) {
+            cache.get(url)?.let { return it }
+            requests[url]
+        }
+        if (active != null) return active.await()
+
+        downloadSlots.acquire()
+        var ownsSlot = true
+        val request = try {
+            synchronized(requests) {
+                cache.get(url)?.let { return it }
+                requests[url] ?: imageScope.async(start = CoroutineStart.LAZY) {
+                    val image = fetch(executor, url, sessionClient)
+                    if (image != null || !url.startsWith("$API_BASE/api/img/")) {
+                        image
+                    } else {
+                        delay(500)
+                        fetch(executor, url, sessionClient)
+                    }
+                }.also { pending ->
+                    requests[url] = pending
+                    ownsSlot = false
+                    pending.invokeOnCompletion {
+                        synchronized(requests) { requests.remove(url, pending) }
+                        downloadSlots.release()
+                    }
+                    pending.start()
+                }
+            }
+        } finally {
+            if (ownsSlot) downloadSlots.release()
+        }
+        return request.await()
+    }
+
+    private fun fetch(executor: GeckoWebExecutor, url: String, sessionClient: HomeSessionClient): ImageBitmap? {
         cache.get(url)?.let { return it }
         if (url.toHttpUriOrNull() == null) return null
+        val proxyImage = url.startsWith("$API_BASE/api/img/")
+        fun logIssue(reason: String) {
+            if (BuildConfig.DEBUG && proxyImage) {
+                android.util.Log.d("BrowserHomeImage", reason)
+            }
+        }
         return runCatching {
-            val response = if (url.startsWith("$API_BASE/api/img/") && sessionClient != null) {
+            val response = if (proxyImage) {
                 sessionClient.fetchServerImageResponse(url)
             } else {
                 val request = WebRequest.Builder(url).header("User-Agent", BrowserNetwork.agent(false)).build()
@@ -131,6 +184,7 @@ internal object HomeImageLoader {
             }
             if (response == null || response.statusCode !in 200..299 || response.body == null) {
                 response?.body?.let { runCatching { it.close() } }
+                logIssue("response status=${response?.statusCode ?: "none"}")
                 return@runCatching null
             }
             val bytes = response.body!!.use { input ->
@@ -143,9 +197,16 @@ internal object HomeImageLoader {
                     out.write(buf, 0, n)
                 }
                 out.toByteArray()
-            } ?: return@runCatching null
+            } ?: run {
+                logIssue("image exceeds the byte limit")
+                return@runCatching null
+            }
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                logIssue("invalid image bounds bytes=${bytes.size}")
+                return@runCatching null
+            }
             var sample = 1
             while (bounds.outWidth / sample > 256 || bounds.outHeight / sample > 256) {
                 sample *= 2
@@ -153,8 +214,11 @@ internal object HomeImageLoader {
             val opts = BitmapFactory.Options().apply { inSampleSize = sample }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()?.also {
                 cache.put(url, it)
+            } ?: run {
+                logIssue("decode failed bytes=${bytes.size}")
+                null
             }
-        }.getOrNull()
+        }.onFailure { logIssue("image read failed: ${it.javaClass.simpleName}") }.getOrNull()
     }
 }
 
