@@ -12,13 +12,12 @@ BrowserEngine is an Android browser with a bundled GeckoView engine and a Jetpac
 - View browsing and search history with site favicons, plus address-bar suggestions when typing.
 - Use experimental **Incognito Mode** (private GeckoView sessions with no history or persistent browsing data saved).
 - Download files to the device’s public `Downloads` folder (with runtime storage permission on Android 5–9), cancel active downloads, and track speed/ETA, rename, or delete files when the enhanced downloads experiment is active.
-- Manage first-party and third-party cookies independently, clear cookies, and disable the website cache.
+- Manage first-party and third-party cookies independently, clear cookies, and choose whether top-level page loads bypass service workers.
 
 ## Networking and security
 
 - Browse over HTTP/1.1 or HTTP/2. HTTP/3 over QUIC is available as an opt-in setting and is off by default.
 - Inspect the HTTP and TLS versions, cipher suite, key exchange group and remote IP when GeckoView reports them, including across redirects and SPA navigations.
-- Keep **Disable website cache** enabled for more reliable Connection Details. Turning it off and restarting BrowserEngine re-enables the HTTP cache and service workers. On some sites, the TLS details, remote IP address, and HTTP version may then appear as **Unavailable**.
 - Use TLS 1.3 with hybrid X25519MLKEM768 key exchange on compatible servers, including over QUIC. The cipher selection in Settings applies to TLS over TCP and automatically caps to TLS 1.2 if all TLS 1.3 suites are disabled.
 - View certificate subject, issuer, validity and alternative names when the certificate details experiment is active. BrowserEngine can show details for certificates rejected by GeckoView and supports temporary certificate exceptions where the engine permits them.
 

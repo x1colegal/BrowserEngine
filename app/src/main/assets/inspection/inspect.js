@@ -1,3 +1,5 @@
+browser.mainDocumentNetwork?.start();
+
 const pageRequests = {urls: ["http://*/*", "https://*/*"], types: ["main_frame"]};
 const connections = new Map();
 const lastPeers = new Map();

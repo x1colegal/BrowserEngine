@@ -642,7 +642,9 @@ private fun videoAspect(width: Long, height: Long): Rational {
 }
 
 private const val BROWSER_PREFERENCES = "browser"
-private const val WEBSITE_CACHE_DISABLED = "website_cache_disabled"
+// Use a new key so settings from before the cache and service worker controls were split do not carry over.
+private const val DISABLE_HTTP_CACHE = "disable_http_cache"
+private const val BYPASS_DOCUMENT_SERVICE_WORKER = "bypass_document_service_worker"
 private const val HTTP2_ENABLED = "http2_enabled"
 private const val HTTP3_ENABLED = "http3_enabled"
 private const val COOKIES_ALLOWED = "cookies_allowed"
@@ -663,7 +665,10 @@ private fun homePresentation(experiments: Set<String>) = when {
 }
 
 internal object BrowserRuntime {
-    var websiteCacheDisabled = true
+    var websiteCacheDisabled = false
+        private set
+
+    var bypassDocumentServiceWorker = true
         private set
 
     var http2Enabled = true
@@ -682,7 +687,8 @@ internal object BrowserRuntime {
         PlaybackPreferences.load(app)
         val config = app.filesDir.resolve("geckoview.yaml")
         val preferences = AppPrefs.get(app, BROWSER_PREFERENCES)
-        websiteCacheDisabled = preferences.getBoolean(WEBSITE_CACHE_DISABLED, true)
+        websiteCacheDisabled = preferences.getBoolean(DISABLE_HTTP_CACHE, false)
+        bypassDocumentServiceWorker = preferences.getBoolean(BYPASS_DOCUMENT_SERVICE_WORKER, true)
         http2Enabled = preferences.getBoolean(HTTP2_ENABLED, true)
         http3Enabled = preferences.getBoolean(HTTP3_ENABLED, false)
         enabledCiphers = readEnabledCiphers(preferences)
@@ -693,7 +699,7 @@ internal object BrowserRuntime {
             appendLine("  network.http.http3.enable: $http3Enabled")
             appendLine("  browser.cache.disk.enable: ${!websiteCacheDisabled}")
             appendLine("  browser.cache.memory.enable: ${!websiteCacheDisabled}")
-            appendLine("  dom.serviceWorkers.enabled: ${!websiteCacheDisabled}")
+            appendLine("  browserengine.bypass_service_worker_on_document: $bypassDocumentServiceWorker")
             for (cipher in TlsCipherSuite.entries) {
                 appendLine("  ${cipher.preference}: ${cipher in enabledCiphers}")
             }
@@ -756,6 +762,7 @@ private fun readEnabledCiphers(preferences: SharedPreferences): Set<TlsCipherSui
     }
 
 private const val HOME_HISTORY_URI = "resource://android/assets/home-history.html"
+private const val LOAD_ERROR_URI = "resource://android/assets/errors/load-error.html"
 
 private class BrowserTabs(
     context: Context,
@@ -790,9 +797,13 @@ private class BrowserTabs(
         private set
     var thirdPartyCookiesAllowed by mutableStateOf(preferences.getBoolean(THIRD_PARTY_COOKIES_ALLOWED, true))
         private set
-    var websiteCacheDisabled by mutableStateOf(preferences.getBoolean(WEBSITE_CACHE_DISABLED, true))
+    var websiteCacheDisabled by mutableStateOf(preferences.getBoolean(DISABLE_HTTP_CACHE, false))
         private set
     val cacheChangePending get() = websiteCacheDisabled != BrowserRuntime.websiteCacheDisabled
+
+    var bypassDocumentServiceWorker by mutableStateOf(preferences.getBoolean(BYPASS_DOCUMENT_SERVICE_WORKER, true))
+        private set
+    val documentWorkerChangePending get() = bypassDocumentServiceWorker != BrowserRuntime.bypassDocumentServiceWorker
     val tabs = mutableStateListOf<BrowserSession>()
     var current by mutableStateOf<BrowserSession?>(null)
         private set
@@ -891,9 +902,8 @@ private class BrowserTabs(
         newTab()
     }
 
-    fun openHome(tab: BrowserSession) {
-        tab.openHomeEntry()
-        showHome(tab)
+    fun openHome(tab: BrowserSession, replaceHistory: Boolean = false) {
+        if (tab.openHomeEntry(replaceHistory)) showHome(tab)
     }
 
     private fun showHome(tab: BrowserSession) {
@@ -922,7 +932,7 @@ private class BrowserTabs(
                         android.util.Log.e("BrowserHome", "Failed to load native home", it)
                     }.getOrNull()
                 }
-                if (!tabs.contains(tab) || !tab.nativeHome) return@launch
+                if (homeRequests[tab] !== requestJob || !tabs.contains(tab) || !tab.nativeHome) return@launch
                 if (data != null) {
                     nativeHomeSections = data.sections
                     if (nativeHomeWeather == null && !weatherUpdating) nativeHomeWeather = data.weather
@@ -931,7 +941,7 @@ private class BrowserTabs(
             } finally {
                 if (homeRequests[tab] === coroutineContext[kotlinx.coroutines.Job]) {
                     homeRequests.remove(tab)
-                    tab.finishHomeLoading()
+                    if (tab.nativeHome) tab.finishHomeLoading()
                 }
             }
         }
@@ -1027,7 +1037,12 @@ private class BrowserTabs(
 
     fun updateWebsiteCache(disabled: Boolean) {
         websiteCacheDisabled = disabled
-        preferences.edit().putBoolean(WEBSITE_CACHE_DISABLED, disabled).apply()
+        preferences.edit().putBoolean(DISABLE_HTTP_CACHE, disabled).apply()
+    }
+
+    fun updateDocumentWorkerBypass(enabled: Boolean) {
+        bypassDocumentServiceWorker = enabled
+        preferences.edit().putBoolean(BYPASS_DOCUMENT_SERVICE_WORKER, enabled).apply()
     }
 
     fun setHttp2(value: Boolean) {
@@ -1113,6 +1128,11 @@ private class BrowserSession(
         private set
     private var pageLoading = false
     private var homeEntryActive = false
+    private var awaitingHistoryLocation = false
+    private var homePlaceholderPending = false
+    private var homePlaceholderLocated = false
+    private var geckoLocation: String? = null
+    private var pendingLoadFlags = GeckoSession.LOAD_FLAGS_NONE
     var security by mutableStateOf<JSONObject?>(null)
         private set
     private val originSecurity = mutableMapOf<String, JSONObject>()
@@ -1157,6 +1177,7 @@ private class BrowserSession(
     }
 
     fun openMedia(target: MediaTarget, cert: java.security.cert.X509Certificate? = null) {
+        if (mediaBeforeHome != target) mediaBeforeHome = null
         mediaForward = null
         if (pipSession != null || pendingClonedPip) {
             exitClonedPip()
@@ -1177,9 +1198,14 @@ private class BrowserSession(
     var failure by mutableStateOf<String?>(null)
         private set
     private var mediaForward by mutableStateOf<MediaTarget?>(null)
-    val hasForwardEntry get() = media == null && (mediaForward != null || canGoForward)
+    private var mediaBeforeHome by mutableStateOf<MediaTarget?>(null)
+    val hasBackEntry get() = mediaBeforeHome != null || canGoBack
+    private var forwardFromFallbackHome by mutableStateOf<String?>(null)
+    val hasForwardEntry get() = if (media != null) mediaBeforeHome != null
+        else mediaForward != null || forwardFromFallbackHome != null || canGoForward
 
     fun backFromMedia() {
+        mediaBeforeHome = null
         mediaForward = media
         media = null
     }
@@ -1234,6 +1260,22 @@ private class BrowserSession(
     private var firstDesktopPage: String? = null
     private var modePageStarted = false
     private val modeHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val homePlaceholderTimeout = Runnable {
+        traceConnection("home placeholder timed out")
+        session.stop()
+        finishHomePlaceholder()
+    }
+
+    private fun finishHomePlaceholder() {
+        if (!homePlaceholderPending) return
+        homePlaceholderPending = false
+        homePlaceholderLocated = false
+        modeHandler.removeCallbacks(homePlaceholderTimeout)
+        val completedSession = session
+        modeHandler.post {
+            if (session === completedSession && completedSession.isOpen) dispatchPendingLoad()
+        }
+    }
     var nativeHome by mutableStateOf(false)
         private set
     private var inspector: WebExtension? = null
@@ -1384,10 +1426,16 @@ private class BrowserSession(
                 hasUserGesture: Boolean
             ) {
                 if (session !== this@BrowserSession.session) return
+                geckoLocation = url
                 if (url == HOME_HISTORY_URI) {
-                    if (!homeEntryActive) onHomeVisited(this@BrowserSession)
+                    if (homePlaceholderPending) homePlaceholderLocated = true
+                    if (awaitingHistoryLocation) {
+                        awaitingHistoryLocation = false
+                        onHomeVisited(this@BrowserSession)
+                    }
                     return
                 }
+                if (url != null) awaitingHistoryLocation = false
                 if (!homeEntryActive && url?.toHttpUriOrNull() != null) {
                     val changed = this@BrowserSession.url != url
                     this@BrowserSession.url = url
@@ -1418,7 +1466,10 @@ private class BrowserSession(
                 if (session !== this@BrowserSession.session) {
                     return GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.DENY)
                 }
-                if (request.uri == HOME_HISTORY_URI) return null
+                if (request.uri == HOME_HISTORY_URI) {
+                    return if (homeEntryActive || homePlaceholderPending || awaitingHistoryLocation) null
+                    else GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.DENY)
+                }
                 if (homeEntryActive) return GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.DENY)
                 if (request.target == GeckoSession.NavigationDelegate.TARGET_WINDOW_NEW) {
                     allowNewSession = request.hasUserGesture && !request.isRedirect
@@ -1446,7 +1497,13 @@ private class BrowserSession(
             }
 
             override fun onLoadError(session: GeckoSession, uri: String?, error: WebRequestError): GeckoResult<String>? {
-                if (session !== this@BrowserSession.session || nativeHome) return null
+                if (session !== this@BrowserSession.session) return null
+                if (uri == HOME_HISTORY_URI) {
+                    finishHomePlaceholder()
+                    return null
+                }
+                if (nativeHome) return null
+                awaitingHistoryLocation = false
                 if (uri != null) url = uri
                 rejectedCertificate = uri
                     ?.takeIf { it.toHttpUriOrNull()?.scheme.equals("https", true) }
@@ -1468,7 +1525,7 @@ private class BrowserSession(
                             GeckoResult.fromValue("resource://android/assets/errors/certificate-warning.html?tls")
                         } else {
                             failure = "A secure connection could not be established."
-                            null
+                            GeckoResult.fromValue(LOAD_ERROR_URI)
                         }
                     }
                     else -> {
@@ -1477,7 +1534,7 @@ private class BrowserSession(
                             WebRequestError.ERROR_NET_TIMEOUT -> "The connection timed out."
                             else -> "The page could not be loaded."
                         }
-                        null
+                        GeckoResult.fromValue(LOAD_ERROR_URI)
                     }
                 }
             }
@@ -1520,7 +1577,13 @@ private class BrowserSession(
             }
 
             override fun onPageStop(session: GeckoSession, success: Boolean) {
-                if (session !== this@BrowserSession.session || nativeHome) return
+                if (session !== this@BrowserSession.session) return
+                if (homePlaceholderPending && homePlaceholderLocated) {
+                    traceConnection("home placeholder stopped success=$success")
+                    finishHomePlaceholder()
+                    return
+                }
+                if (nativeHome) return
                 traceConnection("stop host=${url.toHttpUriOrNull()?.httpHost} success=$success hasReport=${securityFor(url) != null}")
                 traceMode("pageStop success=$success host=${url.toHttpUriOrNull()?.httpHost} hasInspectorReport=${security != null}")
                 if (success && modePageStarted && desktop && mobilePageUrl != null && firstDesktopPage == null) {
@@ -1719,13 +1782,20 @@ private class BrowserSession(
             }, "video")
         }
         extensionReady = true
+        dispatchPendingLoad()
+    }
+
+    private fun dispatchPendingLoad() {
+        if (!extensionReady || homePlaceholderPending) return
         val target = pendingUrl
+        val flags = pendingLoadFlags
+        pendingLoadFlags = GeckoSession.LOAD_FLAGS_NONE
         pendingUrl = null
         val htmlBytes = pendingHtml
         pendingHtml = null
         when {
             htmlBytes != null -> session.load(GeckoSession.Loader().data(htmlBytes, "text/html"))
-            target != null -> session.loadUri(target)
+            target != null -> session.load(GeckoSession.Loader().uri(target).flags(flags))
         }
     }
 
@@ -1870,8 +1940,10 @@ private class BrowserSession(
             return
         }
         finishHomeLoading()
+        awaitingHistoryLocation = false
+        forwardFromFallbackHome = null
+        mediaBeforeHome = null
         modeChangeUrl = null
-        modeHandler.removeCallbacksAndMessages(null)
         mobilePageUrl = null
         firstDesktopPage = null
         pageCertificate = null
@@ -1884,13 +1956,17 @@ private class BrowserSession(
         security = null
         pendingHtml = null
         url = target
-        if (extensionReady) session.loadUri(target) else pendingUrl = target
+        pendingUrl = target
+        pendingLoadFlags = GeckoSession.LOAD_FLAGS_NONE
+        dispatchPendingLoad()
     }
 
     fun openLocalHtml(bytes: ByteArray, displayLabel: String) {
         finishHomeLoading()
+        awaitingHistoryLocation = false
+        forwardFromFallbackHome = null
+        mediaBeforeHome = null
         modeChangeUrl = null
-        modeHandler.removeCallbacksAndMessages(null)
         mobilePageUrl = null
         firstDesktopPage = null
         pageCertificate = null
@@ -1909,17 +1985,16 @@ private class BrowserSession(
         } else {
             bytes
         }
-        if (extensionReady) {
-            session.load(GeckoSession.Loader().data(styledBytes, "text/html"))
-        } else {
-            pendingHtml = styledBytes
-        }
+        pendingHtml = styledBytes
+        dispatchPendingLoad()
     }
 
     fun openLocalUri(target: String) {
         finishHomeLoading()
+        awaitingHistoryLocation = false
+        forwardFromFallbackHome = null
+        mediaBeforeHome = null
         modeChangeUrl = null
-        modeHandler.removeCallbacksAndMessages(null)
         mobilePageUrl = null
         firstDesktopPage = null
         pageCertificate = null
@@ -1932,7 +2007,9 @@ private class BrowserSession(
         security = null
         pendingHtml = null
         url = target
-        if (extensionReady) session.loadUri(target) else pendingUrl = target
+        pendingUrl = target
+        pendingLoadFlags = GeckoSession.LOAD_FLAGS_NONE
+        dispatchPendingLoad()
     }
 
     var homeBackoffSeconds by mutableIntStateOf(0)
@@ -1963,9 +2040,16 @@ private class BrowserSession(
             stopWebPipForNavigation()
             failure = null
             security = null
-            if (extensionReady) {
-                session.reload(if (bypassCache) GeckoSession.LOAD_FLAGS_BYPASS_CACHE else GeckoSession.LOAD_FLAGS_NONE)
-            } else pendingUrl = url
+            val flags = if (bypassCache) GeckoSession.LOAD_FLAGS_BYPASS_CACHE else GeckoSession.LOAD_FLAGS_NONE
+            if (pendingHtml != null) {
+                dispatchPendingLoad()
+            } else if (pendingUrl != null || homePlaceholderPending || geckoLocation == HOME_HISTORY_URI || !extensionReady) {
+                pendingUrl = url
+                pendingLoadFlags = flags
+                dispatchPendingLoad()
+            } else {
+                session.reload(flags)
+            }
         }
     }
 
@@ -1978,9 +2062,17 @@ private class BrowserSession(
 
     fun moveInHistory(forward: Boolean) {
         if (forward) {
+            if (media != null && mediaBeforeHome != null) {
+                media = null
+                return
+            }
             mediaForward?.let { openMedia(it); return }
+            forwardFromFallbackHome?.let { navigate(it); return }
             if (!canGoForward) return
-        } else if (!canGoBack) return
+        } else {
+            mediaBeforeHome?.let { openMedia(it); return }
+            if (!canGoBack) return
+        }
         mediaForward = null
         media = null
         stopWebPipForNavigation()
@@ -1989,22 +2081,46 @@ private class BrowserSession(
         finishHomeLoading()
         homeEntryActive = false
         nativeHome = false
+        failure = null
         pageLoading = false
         progress = 100
-        if (forward) session.goForward() else session.goBack()
+        awaitingHistoryLocation = true
+        // Native Home and error pages may have no interaction inside the Gecko document.
+        if (forward) session.goForward(false) else session.goBack(false)
     }
 
-    fun openHomeEntry() {
-        if (homeEntryActive) return
+    fun openHomeEntry(replaceHistory: Boolean): Boolean {
+        awaitingHistoryLocation = false
+        if (homeEntryActive) {
+            if (media != null) {
+                mediaBeforeHome = media
+                media = null
+                return false
+            }
+            return true
+        }
+        mediaBeforeHome = media
         mediaForward = null
+        forwardFromFallbackHome = url.takeIf { replaceHistory && it.toHttpUriOrNull() != null }
         stopWebPipForNavigation()
         sendWebPipAction("pause", false)
         webMediaSession?.pause()
         session.stop()
-        session.loadUri(HOME_HISTORY_URI)
+        homeEntryActive = true
+        homePlaceholderPending = true
+        homePlaceholderLocated = false
+        modeHandler.removeCallbacks(homePlaceholderTimeout)
+        modeHandler.postDelayed(homePlaceholderTimeout, 1500L)
+        val flags = if (replaceHistory) GeckoSession.LOAD_FLAGS_REPLACE_HISTORY else GeckoSession.LOAD_FLAGS_NONE
+        session.load(GeckoSession.Loader().uri(HOME_HISTORY_URI).flags(flags))
+        return true
     }
 
     private fun replaceWebSession() {
+        awaitingHistoryLocation = false
+        homePlaceholderPending = false
+        homePlaceholderLocated = false
+        geckoLocation = null
         modeHandler.removeCallbacksAndMessages(null)
         modePageStarted = false
         pendingUrl = null
@@ -2043,11 +2159,14 @@ private class BrowserSession(
     }
 
     fun showHome(useNativeFeed: Boolean) {
+        attachedWebView?.visibility = View.INVISIBLE
         homeEntryActive = true
         nativeHome = useNativeFeed
         finishHomeLoading()
         media = null
         pendingUrl = null
+        pendingHtml = null
+        pendingLoadFlags = GeckoSession.LOAD_FLAGS_NONE
         pageLoading = false
         progress = 100
         modeChangeUrl = null
@@ -2533,6 +2652,9 @@ private fun BrowserContent(
         if (immersiveVideo) setVideoFullscreen(true)
         onDispose { if (immersiveVideo) setVideoFullscreen(false) }
     }
+    val canReturnToPreviousTab = browser.closeOnBack && tabs.tabs.size > 1
+    val canReturnToHome = browser.url.isNotEmpty()
+    val canNavigateBack = media != null || browser.hasBackEntry || canReturnToPreviousTab || canReturnToHome
     val back = {
         when {
             nativeFullscreen -> nativeFullscreen = false
@@ -2541,9 +2663,10 @@ private fun BrowserContent(
             screen == Screen.Certificate -> screen = Screen.Connection
             screen != Screen.Browser -> screen = Screen.Browser
             media != null -> browser.backFromMedia()
-            browser.canGoBack -> browser.moveInHistory(forward = false)
-            browser.closeOnBack && tabs.tabs.size > 1 -> tabs.closeTab(browser)
-            else -> tabs.openHome(browser)
+            browser.hasBackEntry -> browser.moveInHistory(forward = false)
+            canReturnToPreviousTab -> tabs.closeTab(browser)
+            canReturnToHome -> tabs.openHome(browser, replaceHistory = true)
+            else -> Unit
         }
     }
 
@@ -2597,8 +2720,8 @@ private fun BrowserContent(
         }
     }
 
-    BackHandler(!inPip && (browser.media != null || webFullscreen ||
-        screen != Screen.Browser || browser.url.isNotEmpty() || (browser.closeOnBack && tabs.tabs.size > 1)), onBack = back)
+    BackHandler(!inPip && (canNavigateBack || webFullscreen || nativeFullscreen ||
+        screen != Screen.Browser), onBack = back)
 
     Box(Modifier.fillMaxSize()) {
     Scaffold(
@@ -2746,8 +2869,7 @@ private fun BrowserContent(
                                         )
                                         DropdownMenuItem(
                                             text = { Text("Back") },
-                                            enabled = media != null || browser.canGoBack ||
-                                                browser.url.isNotEmpty() || (browser.closeOnBack && tabs.tabs.size > 1),
+                                            enabled = canNavigateBack,
                                             leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) },
                                             onClick = { options = false; back() }
                                         )
@@ -2800,7 +2922,7 @@ private fun BrowserContent(
                         onMediaCertificate = browser::updateMediaCertificate
                     )
                 }
-            } else if (!browser.nativeHome && !isSettingsScreen) {
+            } else if (!isSettingsScreen) {
                 key(browser.session) {
                     AndroidView(
                         factory = { context ->
@@ -2816,7 +2938,8 @@ private fun BrowserContent(
                             it.releaseSession()
                         },
                         update = {
-                            val showSource = screen == Screen.Browser && browser.url.isNotEmpty() && browser.failure == null
+                            val showSource = screen == Screen.Browser && !browser.nativeHome &&
+                                browser.url.isNotEmpty() && browser.failure == null
                             it.visibility = if (showSource) View.VISIBLE else View.INVISIBLE
                         }
                     )
@@ -2936,9 +3059,17 @@ private fun BrowserContent(
                         headlineContent = { Text("Disable website cache") },
                         supportingContent = {
                             Text(if (tabs.cacheChangePending) "Restart BrowserEngine to apply this change."
-                                else "Disable the HTTP cache and service workers. This can affect offline sites.")
+                                else "Disable the HTTP cache for websites.")
                         },
                         trailingContent = { Switch(tabs.websiteCacheDisabled, tabs::updateWebsiteCache) }
+                    )
+                    ListItem(
+                        headlineContent = { Text("Disable Service Workers only on Main Document") },
+                        supportingContent = {
+                            Text(if (tabs.documentWorkerChangePending) "Restart BrowserEngine to apply this change."
+                                else "Load top-level pages from the network for live connection details.")
+                        },
+                        trailingContent = { Switch(tabs.bypassDocumentServiceWorker, tabs::updateDocumentWorkerBypass) }
                     )
                     var videoDecoderMode by remember { mutableStateOf(PlaybackPreferences.videoDecoderMode) }
                     var audioDecoderMode by remember { mutableStateOf(PlaybackPreferences.audioDecoderMode) }
@@ -2979,35 +3110,40 @@ private fun BrowserContent(
                 }
                 else -> {
                     when {
-                        browser.nativeHome -> NativeHomeScreen(
-                            tabs.nativeHomeSections,
-                            tabs.nativeHomeWeather,
-                            tabs.savedWeatherLocation,
-                            tabs.weatherUpdating,
-                            tabs.weatherError,
-                            tabs.weatherBackoffSeconds,
-                            if (ServerExperiment.WEATHER_DETAILS.key in activeExperiments) ({
-                                screen = Screen.Weather
-                                if (tabs.nativeHomeWeather?.daily.isNullOrEmpty()) tabs.refreshWeather()
-                            }) else null,
-                            ServerExperiment.WEATHER_LOADING_PLACEHOLDER.key in activeExperiments,
-                            browser.homeBackoffSeconds,
-                            browser.homeLoading,
-                            tabs.incognito,
-                            tabs.executor,
-                            tabs.homeClient,
-                            search = { query ->
-                                focus.clearFocus()
-                                val searchUrl = "https://www.google.com/search?q=${Uri.encode(query)}"
-                                tabs.history.recordSearch(query, searchUrl, tabs.incognito)
-                                browser.navigate(searchUrl)
-                            },
-                            navigate = browser::navigate,
-                            searchLocations = tabs::searchWeatherLocations,
-                            updateWeather = tabs::updateWeather,
-                            refreshWeather = tabs::refreshWeather,
-                            retry = { tabs.openHome(browser) }
-                        )
+                        browser.nativeHome -> Surface(
+                            Modifier.fillMaxSize(),
+                            color = MaterialTheme.colorScheme.background
+                        ) {
+                            NativeHomeScreen(
+                                tabs.nativeHomeSections,
+                                tabs.nativeHomeWeather,
+                                tabs.savedWeatherLocation,
+                                tabs.weatherUpdating,
+                                tabs.weatherError,
+                                tabs.weatherBackoffSeconds,
+                                if (ServerExperiment.WEATHER_DETAILS.key in activeExperiments) ({
+                                    screen = Screen.Weather
+                                    if (tabs.nativeHomeWeather?.daily.isNullOrEmpty()) tabs.refreshWeather()
+                                }) else null,
+                                ServerExperiment.WEATHER_LOADING_PLACEHOLDER.key in activeExperiments,
+                                browser.homeBackoffSeconds,
+                                browser.homeLoading,
+                                tabs.incognito,
+                                tabs.executor,
+                                tabs.homeClient,
+                                search = { query ->
+                                    focus.clearFocus()
+                                    val searchUrl = "https://www.google.com/search?q=${Uri.encode(query)}"
+                                    tabs.history.recordSearch(query, searchUrl, tabs.incognito)
+                                    browser.navigate(searchUrl)
+                                },
+                                navigate = browser::navigate,
+                                searchLocations = tabs::searchWeatherLocations,
+                                updateWeather = tabs::updateWeather,
+                                refreshWeather = tabs::refreshWeather,
+                                retry = { tabs.openHome(browser) }
+                            )
+                        }
                         browser.homeLoading -> Column(
                             Modifier.align(Alignment.Center).padding(24.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,

@@ -1,0 +1,12 @@
+[
+  {
+    "namespace": "mainDocumentNetwork",
+    "functions": [
+      {
+        "name": "start",
+        "type": "function",
+        "parameters": []
+      }
+    ]
+  }
+]

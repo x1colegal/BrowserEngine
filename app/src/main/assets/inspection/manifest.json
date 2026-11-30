@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "BrowserEngine Connection Inspector",
-  "version": "1.19",
+  "version": "1.21",
   "browser_specific_settings": {
     "gecko": {
       "id": "connection@browserengine.local"
@@ -36,5 +36,21 @@
         "video.css"
       ]
     }
-  ]
+  ],
+  "experiment_apis": {
+    "mainDocumentNetwork": {
+      "schema": "main-document-network-schema.json",
+      "parent": {
+        "scopes": [
+          "addon_parent"
+        ],
+        "paths": [
+          [
+            "mainDocumentNetwork"
+          ]
+        ],
+        "script": "main-document-network.js"
+      }
+    }
+  }
 }

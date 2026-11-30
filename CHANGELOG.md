@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.3
+
+- Keep the HTTP cache enabled by default and configure it independently of service workers.
+- Add **Disable Service Workers only on Main Document**. It bypasses service worker interception and the HTTP cache for top-level documents so Connection Details can report the live remote IP, TLS and HTTP version.
+- Queue site loads until the Home placeholder finishes or is cancelled, and make Reload use the requested address while the placeholder is still active.
+- Keep failed loads in session history and fix Back and Forward around Home, including when returning from ExoPlayer. Prevent Back from repeatedly adding a Home entry and hide the site surface when returning to Home.
+
 ## 3.2
 
 - Improve connection inspection diagnostics with the page path, redirect count, HTTP response status, and request events.
