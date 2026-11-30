@@ -225,7 +225,11 @@ internal object HomeImageLoader {
 internal data class HomeCredentials(val id: String, val token: String, val expiry: Long)
 internal data class WeatherLocationResult(val name: String, val display: String, val coords: String)
 
-internal class HomeSessionClient(context: Context, private val executor: GeckoWebExecutor) {
+internal class HomeSessionClient(
+    context: Context,
+    private val executor: GeckoWebExecutor,
+    private val useDynamicTabs: Boolean
+) {
     private val appContext = context.applicationContext
     private val preferences = AppPrefs.get(appContext, "home_session")
     private val homeFeedLock = Mutex()
@@ -292,7 +296,7 @@ internal class HomeSessionClient(context: Context, private val executor: GeckoWe
             if (error is ApiStatus) throw error
             fetchWithSessionRefresh()
         }
-        return feed.homeFeedData(ServerExperiments.pending(appContext).contains(ServerExperiment.HOME_TABS.key))
+        return feed.homeFeedData(useDynamicTabs)
     }
 
     fun searchWeatherLocations(query: String): List<WeatherLocationResult> {
@@ -471,6 +475,15 @@ internal object ServerExperiments {
             }
             editor.apply()
         }
+    }
+
+    private var processFlags: Set<String>? = null
+
+    @Synchronized
+    fun activeForProcess(context: Context): Set<String> {
+        processFlags?.let { return it }
+        val flags = if (preferences(context).getBoolean(PROMPTED, false)) pending(context) else emptySet()
+        return flags.also { processFlags = it }
     }
 
     fun pending(context: Context): Set<String> =

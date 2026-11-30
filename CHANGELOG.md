@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.5
+
+- Refresh the weather screen with animated skies, a rolling temperature transition, and redesigned metric cards.
+- Add a sunrise and sunset chart, a U.S. AQI scale for current conditions, and humidity and pressure indicators.
+- Load forecasts exclusively from the weather endpoint. Add a retry icon next to weather errors and retry the original location.
+- Apply new Server Experiments only after restarting the app, including the dynamic Home tabs experiment.
+
 ## 3.4
 
 - Load up to six Home thumbnails concurrently, share in-progress requests, and remove off-screen cards from the download queue.

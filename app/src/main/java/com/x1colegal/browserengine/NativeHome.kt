@@ -1,12 +1,23 @@
 package com.x1colegal.browserengine
 
 import android.content.Context
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -24,6 +35,11 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AcUnit
+import androidx.compose.material.icons.filled.Air
+import androidx.compose.material.icons.filled.CalendarToday
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Thermostat
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Dehaze
 import androidx.compose.material.icons.filled.Edit
@@ -39,12 +55,15 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
@@ -88,7 +107,8 @@ internal data class WeatherInfo(
     val icon: String,
     val updatedAt: String,
     val details: List<Pair<String, String>>,
-    val daily: List<WeatherDay>
+    val daily: List<WeatherDay>,
+    val airQualityIndex: Int?
 )
 
 @Immutable
@@ -104,8 +124,7 @@ internal data class WeatherDay(
 
 @Immutable
 internal data class HomeFeedData(
-    val sections: List<HomeSection>,
-    val weather: WeatherInfo?
+    val sections: List<HomeSection>
 )
 
 internal fun JSONObject.toWeatherInfo(): WeatherInfo? {
@@ -126,7 +145,8 @@ internal fun JSONObject.toWeatherInfo(): WeatherInfo? {
         icon = optString("icon").ifBlank { "cloudy" },
         updatedAt = optString("updated_at"),
         details = optJSONObject("details")?.weatherDetailRows().orEmpty(),
-        daily = optJSONObject("details")?.weatherDays().orEmpty()
+        daily = optJSONObject("details")?.weatherDays().orEmpty(),
+        airQualityIndex = optJSONObject("details")?.optInt("us_aqi", -1)?.takeIf { it >= 0 }
     )
 }
 
@@ -189,7 +209,7 @@ private fun JSONObject.weatherDetailRows(): List<Pair<String, String>> = buildLi
 }
 
 internal fun JSONObject.homeFeedData(useDynamicTabs: Boolean = false): HomeFeedData =
-    HomeFeedData(sections = homeSections(useDynamicTabs), weather = optJSONObject("weather")?.toWeatherInfo())
+    HomeFeedData(sections = homeSections(useDynamicTabs))
 
 internal fun JSONObject.homeSections(useDynamicTabs: Boolean = false): List<HomeSection> {
     val tabs = if (useDynamicTabs) {
@@ -643,11 +663,22 @@ internal fun WeatherDetailsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(18.dp)
                         ) {
-                            Text(
-                                String.format("%.0f°", if (isToday) weather.temperatureC else selectedDay?.highC ?: weather.temperatureC),
-                                color = foreground,
-                                style = MaterialTheme.typography.displayLarge.copy(fontSize = 88.sp, lineHeight = 94.sp)
-                            )
+                            AnimatedContent(
+                                targetState = kotlin.math.round(if (isToday) weather.temperatureC
+                                    else selectedDay?.highC ?: weather.temperatureC).toInt(),
+                                transitionSpec = {
+                                    val direction = if (targetState >= initialState) 1 else -1
+                                    (slideInVertically(tween(230)) { it * direction / 2 } + fadeIn(tween(180))) togetherWith
+                                        (slideOutVertically(tween(230)) { -it * direction / 2 } + fadeOut(tween(130)))
+                                },
+                                label = "Forecast temperature"
+                            ) { temperature ->
+                                Text(
+                                    "$temperature°",
+                                    color = foreground,
+                                    style = MaterialTheme.typography.displayLarge.copy(fontSize = 84.sp, lineHeight = 92.sp)
+                                )
+                            }
                             Icon(icon, contentDescription = null, tint = foreground, modifier = Modifier.size(56.dp))
                         }
                         Text(
@@ -664,7 +695,7 @@ internal fun WeatherDetailsScreen(
                         LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp), color = foreground)
                         Text(if (backoffSeconds > 0) "Waiting ${backoffSeconds}s…" else "Loading weather…", color = foreground)
                     }
-                    error?.let { Text(it, color = Color(0xFFFFDAD6)) }
+                    error?.let { WeatherReloadRow(it, Color(0xFFFFDAD6), refresh) }
                 }
             }
             if (days.isNotEmpty()) {
@@ -674,21 +705,190 @@ internal fun WeatherDetailsScreen(
                     }
                 }
             }
-            items(metrics, key = { it.first }) { (label, value) ->
-                val shape = when (label) {
-                    "Wind speed", "Pressure" -> RoundedCornerShape(percent = 38)
-                    "Humidity", "Visibility" -> RoundedCornerShape(topStart = 30.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 30.dp)
-                    else -> RoundedCornerShape(20.dp)
+            val sunrise = metrics.firstOrNull { it.first == "Sunrise" }?.second
+            val sunset = metrics.firstOrNull { it.first == "Sunset" }?.second
+            if (sunrise != null && sunset != null) {
+                item(key = "solar") { SolarWeatherCard(sunrise, sunset, foreground) }
+            }
+            if (isToday && weather != null) {
+                item(key = "air-quality") { AirQualityCard(weather.airQualityIndex, foreground) }
+            }
+            val otherMetrics = if (sunrise != null && sunset != null) {
+                metrics.filterNot { it.first == "Sunrise" || it.first == "Sunset" }
+            } else metrics
+            items(otherMetrics, key = { it.first }) { (label, value) ->
+                val icon = when {
+                    label.contains("wind", true) -> Icons.Default.Air
+                    label.contains("pressure", true) -> Icons.Default.Speed
+                    label.contains("visibility", true) -> Icons.Default.Visibility
+                    label.contains("precipitation", true) || label.contains("humidity", true) -> Icons.Default.WaterDrop
+                    label.contains("sun", true) || label.contains("UV", true) -> Icons.Default.WbSunny
+                    label.contains("cloud", true) -> Icons.Default.Cloud
+                    else -> Icons.Default.Thermostat
                 }
-                Surface(shape = shape, color = Color(0xFF10192D).copy(alpha = 0.82f)) {
-                    Column(Modifier.fillMaxWidth().heightIn(min = 102.dp).padding(16.dp)) {
-                        Text(label, style = MaterialTheme.typography.labelLarge, color = secondary)
-                        Spacer(Modifier.height(8.dp))
-                        Text(value, style = MaterialTheme.typography.headlineSmall, color = foreground)
+                WeatherDetailPanel(label, icon, foreground) {
+                    val humidity = if (label == "Humidity" || label == "Mean humidity") {
+                        value.removeSuffix("%").replace(',', '.').toFloatOrNull()
+                    } else null
+                    val pressure = if (label == "Pressure") weather?.pressureHpa else null
+                    Box(Modifier.fillMaxWidth().height(86.dp), contentAlignment = Alignment.Center) {
+                        if (humidity != null) {
+                            Canvas(Modifier.matchParentSize()) {
+                                val waterline = size.height * (0.82f - 0.64f * (humidity / 100f).coerceIn(0f, 1f))
+                                val wave = Path().apply {
+                                    moveTo(0f, waterline)
+                                    quadraticTo(size.width * 0.25f, waterline - 9.dp.toPx(), size.width * 0.50f, waterline)
+                                    quadraticTo(size.width * 0.75f, waterline + 9.dp.toPx(), size.width, waterline)
+                                    lineTo(size.width, size.height)
+                                    lineTo(0f, size.height)
+                                    close()
+                                }
+                                drawPath(wave, Brush.verticalGradient(listOf(Color(0xFF69BEDA), Color(0xFF264C72)),
+                                    startY = waterline, endY = size.height), alpha = 0.58f)
+                            }
+                        }
+                        if (pressure != null) {
+                            Canvas(Modifier.size(86.dp)) {
+                                val inset = 5.dp.toPx()
+                                val dial = Size(size.width - inset * 2, size.height - inset * 2)
+                                val stroke = Stroke(3.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                                val fraction = ((pressure - 850.0) / 230.0).coerceIn(0.0, 1.0).toFloat()
+                                drawArc(Color.White.copy(alpha = 0.15f), 145f, 250f, false, Offset(inset, inset), dial, style = stroke)
+                                drawArc(Color(0xFF80CFE9), 145f, 250f * fraction, false, Offset(inset, inset), dial, style = stroke)
+                            }
+                        }
+                        AnimatedContent(value, transitionSpec = { fadeIn(tween(190)) togetherWith fadeOut(tween(110)) },
+                            label = "Weather metric") { metric ->
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(metric.substringBefore(' '), color = foreground,
+                                    style = if (pressure != null) MaterialTheme.typography.titleMedium else MaterialTheme.typography.headlineMedium)
+                                val unit = metric.substringAfter(' ', "")
+                                if (unit.isNotEmpty()) Text(unit, color = secondary, style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun WeatherDetailPanel(title: String, icon: androidx.compose.ui.graphics.vector.ImageVector, foreground: Color,
+    content: @Composable ColumnScope.() -> Unit) {
+    val shape = RoundedCornerShape(24.dp)
+    Surface(
+        Modifier.border(1.dp, Color.White.copy(alpha = 0.15f), shape),
+        shape = shape,
+        color = Color(0xFF101D31).copy(alpha = 0.85f)
+    ) {
+        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(icon, null, tint = Color(0xFFB9E3F6), modifier = Modifier.size(18.dp))
+                Text(title, color = foreground, style = MaterialTheme.typography.labelLarge)
+            }
+            content()
+        }
+    }
+}
+
+@Composable
+private fun SolarWeatherCard(sunrise: String, sunset: String, foreground: Color) {
+    fun minuteOfDay(value: String): Int? {
+        val hour = value.substringBefore(':').toIntOrNull() ?: return null
+        val minute = value.substringAfter(':').toIntOrNull() ?: return null
+        return (hour * 60 + minute).takeIf { hour in 0..23 && minute in 0..59 }
+    }
+    val rise = minuteOfDay(sunrise)
+    val set = minuteOfDay(sunset)
+    Surface(shape = RoundedCornerShape(24.dp), color = Color(0xFF18212E)) {
+        Column {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 13.dp, vertical = 13.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                Icon(Icons.Default.WbSunny, null, tint = Color(0xFFFFD48B), modifier = Modifier.size(17.dp))
+                Text("Sunrise & Sunset", color = foreground, style = MaterialTheme.typography.labelLarge)
+            }
+            Canvas(Modifier.fillMaxWidth().height(76.dp)) {
+                val horizon = size.height * 0.57f
+                val bottom = size.height
+                if (rise != null && set != null && set > rise) {
+                    val left = size.width * rise / 1440f
+                    val right = size.width * set / 1440f
+                    val controlY = size.height * 0.03f
+                    val silhouette = Path().apply {
+                        moveTo(0f, bottom)
+                        quadraticTo(left * 0.5f, bottom, left, horizon)
+                        cubicTo(left + (right - left) * 0.24f, controlY,
+                            right - (right - left) * 0.24f, controlY, right, horizon)
+                        quadraticTo((right + size.width) * 0.5f, bottom, size.width, bottom)
+                        close()
+                    }
+                    drawPath(silhouette, Color(0xFF454B52))
+                    val daylight = Path().apply {
+                        moveTo(left, horizon)
+                        cubicTo(left + (right - left) * 0.24f, controlY,
+                            right - (right - left) * 0.24f, controlY, right, horizon)
+                        close()
+                    }
+                    drawPath(daylight, Color(0xFFFFDBA0))
+                    val sun = Offset((left + right) / 2f, horizon * 0.25f + controlY * 0.75f)
+                    drawCircle(Color(0xFFFFE9BA), 5.dp.toPx(), sun)
+                    drawCircle(Color(0xFFFFD185).copy(alpha = 0.55f), 9.dp.toPx(), sun, style = Stroke(1.dp.toPx()))
+                }
+                drawLine(Color(0xFF7D8792), Offset(0f, horizon), Offset(size.width, horizon), 1.dp.toPx())
+            }
+            Column(
+                Modifier.fillMaxWidth().background(Color(0xFF454B52)).padding(bottom = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(Icons.Default.WbSunny, contentDescription = "Sunrise", tint = Color(0xFFFFD580),
+                        modifier = Modifier.size(15.dp))
+                    Text(sunrise, color = foreground, style = MaterialTheme.typography.labelLarge)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(Icons.Default.NightsStay, contentDescription = "Sunset", tint = Color(0xFFBECEFC),
+                        modifier = Modifier.size(15.dp))
+                    Text(sunset, color = foreground, style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AirQualityCard(index: Int?, foreground: Color) {
+    WeatherDetailPanel("Air Quality", Icons.Default.Air, foreground) {
+        if (index == null) {
+            Text("Unavailable", color = foreground, style = MaterialTheme.typography.bodyMedium)
+            return@WeatherDetailPanel
+        }
+        val thresholds = listOf(0, 50, 100, 150, 200, 300, 500)
+        val colors = listOf(Color(0xFF71D69A), Color(0xFFFFD86A), Color(0xFFFFA25C),
+            Color(0xFFF36B73), Color(0xFFC591EF), Color(0xFFA95776))
+        val band = thresholds.drop(1).indexOfFirst { index <= it }.let { if (it < 0) colors.lastIndex else it }
+        val category = listOf("Good", "Moderate", "Unhealthy for sensitive groups", "Unhealthy",
+            "Very unhealthy", "Hazardous")[band]
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(index.toString(), color = foreground, style = MaterialTheme.typography.headlineLarge)
+            Text("US AQI", color = foreground.copy(alpha = 0.75f), style = MaterialTheme.typography.labelMedium)
+        }
+        Canvas(Modifier.fillMaxWidth().height(12.dp)) {
+            val width = size.width / colors.size
+            colors.forEachIndexed { i, color ->
+                drawRect(color, Offset(i * width, 3.dp.toPx()), Size(width, 6.dp.toPx()))
+            }
+            val fraction = ((index - thresholds[band]).toFloat() /
+                (thresholds[band + 1] - thresholds[band])).coerceIn(0f, 1f)
+            drawCircle(Color.White, 4.dp.toPx(),
+                Offset(((band + fraction) * width).coerceIn(4.dp.toPx(), size.width - 4.dp.toPx()), center.y))
+        }
+        Text(category, color = foreground, style = MaterialTheme.typography.bodySmall)
+        Text("CAMS · Open-Meteo", color = foreground.copy(alpha = 0.75f), style = MaterialTheme.typography.labelSmall)
     }
 }
 
@@ -702,12 +902,21 @@ private fun WeatherForecast(
 ) {
     val dateFormat = remember { java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US) }
     val dayFormat = remember { java.text.SimpleDateFormat("EEE", java.util.Locale.ENGLISH) }
-    Surface(shape = RoundedCornerShape(24.dp), color = Color(0xFF10192D).copy(alpha = 0.82f)) {
-        Column(Modifier.fillMaxWidth().padding(vertical = 16.dp)) {
-            Text(
-                "${days.size}-day forecast", Modifier.padding(horizontal = 16.dp),
-                color = foreground, style = MaterialTheme.typography.titleMedium
-            )
+    val shape = RoundedCornerShape(24.dp)
+    Surface(
+        Modifier.border(1.dp, Color.White.copy(alpha = 0.17f), shape),
+        shape = shape,
+        color = Color(0xFF122537).copy(alpha = 0.76f)
+    ) {
+        Column(Modifier.fillMaxWidth().padding(vertical = 14.dp)) {
+            Row(
+                Modifier.padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.CalendarToday, contentDescription = null, tint = Color(0xFFB9E3F6), modifier = Modifier.size(18.dp))
+                Text("${days.size}-day forecast", color = foreground, style = MaterialTheme.typography.titleMedium)
+            }
             Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -726,7 +935,7 @@ private fun WeatherForecast(
                     Surface(
                         onClick = { onDaySelected(day) },
                         color = Color.White.copy(alpha = if (selectedDate == day.date) 0.22f else 0.08f),
-                        shape = MaterialTheme.shapes.large
+                        shape = RoundedCornerShape(22.dp)
                     ) {
                         Column(
                             Modifier.width(76.dp).padding(vertical = 12.dp),
@@ -760,38 +969,51 @@ private fun WeatherBackdrop(weather: WeatherInfo?, modifier: Modifier) {
         condition == "clear" -> Triple(Color(0xFF22649B), Color(0xFF142840), Color(0xFFFFC776))
         else -> Triple(Color(0xFF3F607A), Color(0xFF182438), Color(0xFFACCDE5))
     }
-    Canvas(modifier.background(Brush.verticalGradient(listOf(top, bottom)))) {
-        val width = size.width
-        val height = size.height
-        drawCircle(
-            brush = Brush.radialGradient(
-                listOf(glow.copy(alpha = 0.46f), Color.Transparent),
-                center = Offset(width * 0.78f, height * 0.15f),
-                radius = width * 0.56f
-            ),
-            radius = width * 0.56f,
-            center = Offset(width * 0.78f, height * 0.15f)
-        )
-        if (condition in listOf("cloudy", "rain", "storm", "fog", "snow")) {
-            for (index in 0..2) {
-                drawOval(
-                    color = glow.copy(alpha = 0.08f),
-                    topLeft = Offset(-width * (0.44f - index * 0.15f), height * (0.31f + index * 0.095f)),
-                    size = Size(width * 1.58f, height * 0.19f)
-                )
-            }
+    val motion = rememberInfiniteTransition(label = "Weather sky")
+    val phase by motion.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(durationMillis = 18_000, easing = LinearEasing)),
+        label = "Sky phase"
+    )
+    Box(modifier.background(Brush.verticalGradient(listOf(top, bottom)))) {
+        Canvas(Modifier.matchParentSize().blur(24.dp)) {
+            val wave = kotlin.math.sin(phase * 2 * kotlin.math.PI).toFloat()
+            val center = Offset(size.width * (0.70f + wave * 0.11f), size.height * 0.22f)
+            val radius = size.width * 0.72f
+            drawCircle(
+                brush = Brush.radialGradient(listOf(glow.copy(alpha = 0.42f), Color.Transparent), center, radius),
+                radius = radius,
+                center = center
+            )
+            val horizon = Offset(size.width * (0.22f - wave * 0.11f), size.height * 0.70f)
+            drawCircle(
+                brush = Brush.radialGradient(listOf(glow.copy(alpha = 0.22f), Color.Transparent), horizon, radius),
+                radius = radius,
+                center = horizon
+            )
         }
-        if (condition == "rain" || condition == "storm") {
-            repeat(24) { index ->
-                val x = width * ((index * 37 % 100) / 100f)
-                val y = height * ((index * 23 % 100) / 100f)
-                drawLine(glow.copy(alpha = 0.23f), Offset(x, y), Offset(x - 6.dp.toPx(), y + 18.dp.toPx()), 1.dp.toPx())
-            }
-        } else if (night || condition == "snow") {
-            repeat(22) { index ->
-                val x = width * ((index * 37 % 100) / 100f)
-                val y = height * ((index * 23 % 100) / 100f)
-                drawCircle(foregroundSparkle, (1 + index % 3).dp.toPx() / 2, Offset(x, y))
+        Canvas(Modifier.matchParentSize()) {
+            val time = phase
+            if (condition == "rain" || condition == "storm") {
+                repeat(26) { index ->
+                    val y = ((index * 23 % 100) / 100f + time * (4 + index % 3)) % 1f
+                    val x = ((index * 37 % 100) / 100f + 1f - y * 0.20f) % 1f
+                    val start = Offset(size.width * x, size.height * y)
+                    drawLine(glow.copy(alpha = 0.30f), start, start + Offset(-5.dp.toPx(), 14.dp.toPx()), 1.dp.toPx())
+                }
+            } else if (night || condition == "snow") {
+                repeat(30) { index ->
+                    val x = (index * 37 % 100) / 100f
+                    val initialY = (index * 23 % 100) / 100f
+                    val y = if (condition == "snow") (initialY + time) % 1f else initialY
+                    val pulse = kotlin.math.sin((time + x) * 4 * kotlin.math.PI).toFloat()
+                    drawCircle(
+                        foregroundSparkle.copy(alpha = 0.35f + pulse * 0.20f),
+                        (1 + index % 3).dp.toPx() / 2,
+                        Offset(size.width * x, size.height * y)
+                    )
+                }
             }
         }
     }
@@ -842,8 +1064,15 @@ private fun WeatherCard(
                     )
                 }
                 if (updating || showLoading) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-                else IconButton(onClick = onEdit) {
-                    Icon(Icons.Default.LocationOn, contentDescription = "Set weather location")
+                else {
+                    if (error != null) {
+                        IconButton(onClick = onRefresh) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Reload weather")
+                        }
+                    }
+                    IconButton(onClick = onEdit) {
+                        Icon(Icons.Default.LocationOn, contentDescription = "Set weather location")
+                    }
                 }
             }
         } else {
@@ -888,9 +1117,19 @@ private fun WeatherCard(
                     Text("Waiting ${backoffSeconds}s…", style = MaterialTheme.typography.bodySmall)
                 }
                 if (error != null) {
-                    Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    WeatherReloadRow(error, MaterialTheme.colorScheme.error, onRefresh)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun WeatherReloadRow(message: String, color: Color, onReload: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(message, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = color)
+        IconButton(onClick = onReload) {
+            Icon(Icons.Default.Refresh, contentDescription = "Reload weather", tint = color)
         }
     }
 }

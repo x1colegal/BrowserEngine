@@ -152,10 +152,9 @@ class MainActivity : ComponentActivity() {
         browser.filePicker.deliver(result.resultCode, result.data)
     }
     private var pendingExperiments by mutableStateOf<Set<String>>(emptySet())
-    private var activeExperiments by mutableStateOf<Set<String>>(emptySet())
+    private lateinit var activeExperiments: Set<String>
     private var discontinued by mutableStateOf(false)
     private var deprecatedPrompt by mutableStateOf(false)
-    private var checkedLaunchVersion = false
     private var deprecatedCheckedThisLaunch = false
     private var foregroundExperimentCheck: kotlinx.coroutines.Job? = null
     private val experimentListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -225,9 +224,7 @@ class MainActivity : ComponentActivity() {
             deprecatedCheckedThisLaunch = true
             deprecatedPrompt = true
         }
-        if (experimentPreferences.getBoolean(ServerExperiments.PROMPTED, false)) {
-            activeExperiments = pendingExperiments
-        }
+        activeExperiments = ServerExperiments.activeForProcess(this)
         experimentPreferences.registerOnSharedPreferenceChangeListener(experimentListener)
         ServerExperiments.schedule(applicationContext)
         val restartState = AppPrefs.get(this, RESTART_PREFERENCES)
@@ -244,12 +241,9 @@ class MainActivity : ComponentActivity() {
             restartUrls ?: savedInstanceState?.getStringArrayList("tabs")
                 ?: arrayListOf(savedInstanceState?.getString("url").orEmpty()),
             if (restartUrls != null) restartSelected else savedInstanceState?.getInt("selectedTab") ?: 0,
-            homePresentation(activeExperiments),
-            ServerExperiment.CERTIFICATE_WARNING.key in activeExperiments
+            activeExperiments
         )
         browser.filePicker.launchPicker = { uploadPickerLauncher.launch(it) }
-        browser.customCertificateWarning = ServerExperiment.CERTIFICATE_WARNING.key in activeExperiments
-        browser.setHomePresentation(homePresentation(activeExperiments))
         browser.downloads.permissionRequester = { callback ->
             pendingDownloadPermissionCallback = callback
             storagePermissionLauncher.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
@@ -365,10 +359,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        val canApply = experimentPreferences.getBoolean(ServerExperiments.PROMPTED, false)
-        if (canApply) applyPendingExperiments()
         val forceCheck = discontinued
-        checkedLaunchVersion = true
         foregroundExperimentCheck = lifecycleScope.launch {
             withContext(Dispatchers.IO) {
                 runCatching { ServerExperiments.fetch(applicationContext, onlyIfDue = !forceCheck) }
@@ -402,16 +393,6 @@ class MainActivity : ComponentActivity() {
             }
         }
         super.onStop()
-    }
-
-    private fun applyPendingExperiments() {
-        activeExperiments = ServerExperiments.pending(this)
-        browser.customCertificateWarning = ServerExperiment.CERTIFICATE_WARNING.key in activeExperiments
-        browser.setHomePresentation(homePresentation(activeExperiments))
-        browser.downloads.permissionRequester = { callback ->
-            pendingDownloadPermissionCallback = callback
-            storagePermissionLauncher.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
-        }
     }
 
     @Suppress("DEPRECATION")
@@ -768,15 +749,16 @@ private class BrowserTabs(
     context: Context,
     urls: List<String>,
     selected: Int,
-    private var homePresentation: HomePresentation,
-    var customCertificateWarning: Boolean
+    activeExperiments: Set<String>
 ) {
     private val preferences = AppPrefs.get(context, BROWSER_PREFERENCES)
     private val runtime = BrowserRuntime.get(context)
     val executor = GeckoWebExecutor(runtime)
     val downloads = BrowserDownloads.get(context)
     val history = BrowserHistory.get(context)
-    val homeClient = HomeSessionClient(context, executor)
+    private val homePresentation = homePresentation(activeExperiments)
+    private val customCertificateWarning = ServerExperiment.CERTIFICATE_WARNING.key in activeExperiments
+    val homeClient = HomeSessionClient(context, executor, ServerExperiment.HOME_TABS.key in activeExperiments)
     private val homeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val filePicker = BrowserFilePicker(context.applicationContext, homeScope)
     private val homeRequests = mutableMapOf<BrowserSession, kotlinx.coroutines.Job>()
@@ -788,6 +770,7 @@ private class BrowserTabs(
         private set
     var weatherBackoffSeconds by mutableIntStateOf(0)
         private set
+    private var failedWeatherLocation: Pair<String, String?>? = null
     var weatherError by mutableStateOf<String?>(null)
         private set
     var incognito by mutableStateOf(false)
@@ -935,7 +918,6 @@ private class BrowserTabs(
                 if (homeRequests[tab] !== requestJob || !tabs.contains(tab) || !tab.nativeHome) return@launch
                 if (data != null) {
                     nativeHomeSections = data.sections
-                    if (nativeHomeWeather == null && !weatherUpdating) nativeHomeWeather = data.weather
                 }
                 tab.finishHomeLoading()
             } finally {
@@ -956,6 +938,7 @@ private class BrowserTabs(
         if (weatherUpdating) return
         weatherUpdating = true
         weatherError = null
+        failedWeatherLocation = null
         homeScope.launch {
             try {
                 val updated = withContext(Dispatchers.IO) {
@@ -966,7 +949,10 @@ private class BrowserTabs(
                     }
                 }
                 updated.onSuccess { nativeHomeWeather = it }
-                updated.onFailure { weatherError = "Could not load weather for \"${label ?: location}\"." }
+                updated.onFailure {
+                    failedWeatherLocation = location to label
+                    weatherError = "Could not load weather for \"${label ?: location}\"."
+                }
             } finally {
                 weatherBackoffSeconds = 0
                 weatherUpdating = false
@@ -975,6 +961,10 @@ private class BrowserTabs(
     }
 
     fun refreshWeather() {
+        failedWeatherLocation?.let { (location, label) ->
+            updateWeather(location, label)
+            return
+        }
         val saved = homeClient.savedWeatherLocation()
         if (saved.isBlank()) return
         updateWeather(saved, homeClient.savedWeatherLabel().takeIf { it.isNotBlank() })
@@ -994,13 +984,6 @@ private class BrowserTabs(
         } else {
             tab.reload()
         }
-    }
-
-    fun setHomePresentation(presentation: HomePresentation) {
-        if (homePresentation == presentation) return
-        homePresentation = presentation
-        tabs.filter { it.displayUrl.isEmpty() || it.displayUrl.substringBefore('#') == HOME_URL }
-            .forEach { openHome(it) }
     }
 
     fun select(tab: BrowserSession) {
