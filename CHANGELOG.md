@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.6
+
+- Track Home, web pages, local content, and ExoPlayer entries in each tab's in-memory navigation history.
+- Open the native Home directly to prevent an internal placeholder from interrupting the first page load.
+- Preserve previously visited pages when opening a new site from the initial Home after going Back. Keep Home in the sequence in both directions.
+- Keep failed pages and certificate warnings in their original history entries.
+- Avoid showing the previous page while navigating and recover when Gecko does not confirm a history restoration.
+- Share concurrent forecast requests for the same location on the server while retaining the five-minute cache and upstream error codes.
+
 ## 3.5
 
 - Refresh the weather screen with animated skies, a rolling temperature transition, and redesigned metric cards.
