@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.8
+
+- Declare Windows-1252 in the bundled page-load and certificate error pages.
+
 ## 3.7
 
 - Reorder Home shortcuts by holding and dragging. Neighboring shortcuts make space as you move, and the shortcut animates into place when dropped. Keep Add shortcut outside the reorder area.
