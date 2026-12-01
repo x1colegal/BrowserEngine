@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.9
+
+- Add **Find in page** to the browser menu, with highlighted matches, a result count, and previous and next controls.
+- Save Desktop site preferences by host and port. Already loaded tabs retain their current mode until Reload or a new navigation.
+- Keep the Home screen and its requests in mobile mode.
+
 ## 3.8
 
 - Declare Windows-1252 in the bundled page-load and certificate error pages.

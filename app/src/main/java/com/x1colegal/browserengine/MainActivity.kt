@@ -885,8 +885,8 @@ private class BrowserTabs(
         val tab = BrowserSession(
             tabId, runtime, preferences, if (home) "" else url, popup, parentTabId, downloads, history, executor,
             incognito, filePicker, { customCertificateWarning }, ::showHome
-        ) {
-            newTab(popup = true, parentTabId = tabId).session
+        ) { destination ->
+            newTab(url = destination, popup = true, parentTabId = tabId).session
         }
         tabs.add(tab)
         if (extensionReady) tab.startInspector(inspector)
@@ -1156,9 +1156,9 @@ private class BrowserSession(
     private val filePicker: BrowserFilePicker,
     private val useCustomCertificateWarning: () -> Boolean,
     private val onHomeVisited: (BrowserSession) -> Unit,
-    private val openPopup: () -> GeckoSession
+    private val openPopup: (String) -> GeckoSession
 ) {
-    var desktop by mutableStateOf(preferences.getBoolean("desktop", false))
+    var desktop by mutableStateOf(popup && desktopModeFor(restore))
         private set
     var url by mutableStateOf("")
         private set
@@ -1167,6 +1167,9 @@ private class BrowserSession(
     var progress by mutableIntStateOf(100)
         private set
     private var pageLoading = false
+    var findDocument by mutableIntStateOf(0)
+        private set
+    val canFindInPage get() = !homeEntryActive && media == null && failure == null && url.isNotEmpty()
     private var homeEntryActive = false
     private var navigationHistory by mutableStateOf(TabNavigationHistory<TabDestination>())
     private var replaceNextWebLocation = false
@@ -1298,6 +1301,7 @@ private class BrowserSession(
         sendWebPipAction("pause", false)
         webMediaSession?.pause()
         session.setActive(false)
+        applyDesktopSettings(desktopModeFor(target.url))
         media = target
         mediaSecurity = null
         mediaCertificate = null
@@ -1449,7 +1453,7 @@ private class BrowserSession(
         })
         if (!popup) session.open(runtime)
         if (!closeOnBack) navigationHistory = navigationHistory.visit(TabDestination.Home)
-        if (restore.toHttpUriOrNull() != null) navigate(restore)
+        if (!popup && restore.toHttpUriOrNull() != null) navigate(restore)
     }
 
     private fun configureSession() {
@@ -1538,6 +1542,7 @@ private class BrowserSession(
                 hasUserGesture: Boolean
             ) {
                 if (session !== this@BrowserSession.session) return
+                val previousLocation = geckoLocation
                 geckoLocation = url
                 if (homeEntryActive || media != null) return
                 if (url != null && (url == this@BrowserSession.url || url != ignoredPreviousLocation && url != "about:blank")) {
@@ -1557,6 +1562,9 @@ private class BrowserSession(
                     automaticWebRedirect = null
                 } else {
                     recordWebDestination(url)
+                }
+                if (desktopPreference(previousLocation.orEmpty()) != desktopPreference(url)) {
+                    applyDesktopSettings(desktopModeFor(url))
                 }
                 webLocationObserved = true
                 if (pageLoading) replaceNextWebLocation = true
@@ -1594,6 +1602,9 @@ private class BrowserSession(
                     }
                     if (!request.isRedirect) pendingNavigationUrls.clear()
                     pendingNavigationUrls.add(request.uri)
+                    if (request.uri.toHttpUriOrNull() != null) {
+                        applyDesktopSettings(desktopModeFor(request.uri))
+                    }
                 }
                 val mime = BrowserNetwork.mediaMime(request.uri, null)
                 if (mime != null && request.uri.toHttpUriOrNull() != null) {
@@ -1607,7 +1618,7 @@ private class BrowserSession(
                 val allowed = allowNewSession
                 allowNewSession = false
                 if (!allowed) return null
-                return GeckoResult.fromValue(openPopup())
+                return GeckoResult.fromValue(openPopup(uri))
             }
 
             override fun onLoadError(session: GeckoSession, uri: String?, error: WebRequestError): GeckoResult<String>? {
@@ -1620,6 +1631,7 @@ private class BrowserSession(
                     replaceNextWebLocation = false
                     ignoredPreviousLocation = null
                     url = uri
+                    applyDesktopSettings(desktopModeFor(uri))
                     pageFrameLocationSeen = true
                     traceConnection("navigation error code=${error.code}")
                 }
@@ -1660,6 +1672,7 @@ private class BrowserSession(
 
         session.progressDelegate = object : GeckoSession.ProgressDelegate {
             override fun onPageStart(session: GeckoSession, url: String) {
+                if (session === this@BrowserSession.session && !homeEntryActive && media == null) findDocument++
                 if (session === this@BrowserSession.session && !homeEntryActive && media == null && url.toHttpUriOrNull() != null) {
                     val current = navigationHistory.current as? TabDestination.Page
                     if (url == ignoredPreviousLocation && current?.url != url) return
@@ -2042,25 +2055,55 @@ private class BrowserSession(
     private fun userAgentMode() = if (desktop) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
         else GeckoSessionSettings.USER_AGENT_MODE_MOBILE
 
-    fun setDesktopMode(value: Boolean) {
-        val target = if (!value && url.substringBefore('#') == firstDesktopPage) mobilePageUrl ?: url else url
-        mobilePageUrl = target.takeIf { value && it.isNotEmpty() }
-        firstDesktopPage = null
+    private fun desktopPreference(url: String): String? =
+        url.toHttpUriOrNull()?.httpEndpointKey()?.let { "desktop_site:$it" }
+
+    private fun desktopModeFor(url: String): Boolean =
+        desktopPreference(url)?.let { preferences.getBoolean(it, false) } ?: false
+
+    private fun applyDesktopSettings(value: Boolean): Boolean {
+        if (desktop == value) return false
         desktop = value
+        session.settings.setUserAgentMode(userAgentMode())
+        session.settings.setUserAgentOverride(BrowserNetwork.agent(desktop))
+        session.settings.setViewportMode(viewport())
+        return true
+    }
+
+    fun setDesktopMode(value: Boolean) {
+        val address = displayUrl
+        val key = desktopPreference(address) ?: return
+        if (value) preferences.edit().putBoolean(key, true).apply()
+        else preferences.edit().remove(key).apply()
+        refreshDesktopMode(address, value)
+    }
+
+    private fun syncDesktopMode(): Boolean {
+        val address = displayUrl
+        return refreshDesktopMode(address, desktopModeFor(address))
+    }
+
+    private fun refreshDesktopMode(address: String, value: Boolean): Boolean {
+        if (desktop == value || address.toHttpUriOrNull() == null) return false
+        val target = if (!value && address.substringBefore('#') == firstDesktopPage) {
+            mobilePageUrl?.takeIf { desktopPreference(it) == desktopPreference(address) } ?: address
+        } else address
+        mobilePageUrl = target.takeIf { value }
+        firstDesktopPage = null
         modeTrace++
-        traceMode("switch desktop=$desktop expectedUa=${BrowserNetwork.agent(desktop)}")
-        preferences.edit().putBoolean("desktop", value).apply()
-        if (homeEntryActive && media == null) {
-            session.settings.setUserAgentMode(userAgentMode())
-            session.settings.setUserAgentOverride(BrowserNetwork.agent(desktop))
-            session.settings.setViewportMode(viewport())
-            return
+        traceMode("switch desktop=$value expectedUa=${BrowserNetwork.agent(value)}")
+        if (media != null) {
+            applyDesktopSettings(value)
+            PipSessionHost.stopExoForTab(id)
+            mediaReload++
+        } else {
+            desktop = value
+            failure = null
+            security = null
+            replaceWebSession()
+            modeChangeUrl = target
         }
-        failure = null
-        security = null
-        replaceWebSession()
-        modeChangeUrl = target.takeIf { it.toHttpUriOrNull() != null }
-        if (media != null) mediaReload++
+        return true
     }
 
     fun onWebViewAttached(attachedSession: GeckoSession, view: BrowserGeckoView? = null) {
@@ -2134,6 +2177,7 @@ private class BrowserSession(
             is TabDestination.Page -> entry.url
             else -> return
         }
+        val modeChanged = applyDesktopSettings(desktopModeFor(target))
         coverPage()
         automaticWebRedirect = null
         val previousLocation = geckoLocation
@@ -2163,7 +2207,7 @@ private class BrowserSession(
             pendingHtml = entry.bytes
         } else {
             replaceNextWebLocation = true
-            if (forward != null && extensionReady && (entry as? TabDestination.Page)?.failed != true) {
+            if (!modeChanged && forward != null && extensionReady && (entry as? TabDestination.Page)?.failed != true) {
                 val history = historyPosition
                 if (history != null && history.getOrNull(history.currentIndex)?.uri == previousLocation) {
                     val step = if (forward) 1 else -1
@@ -2206,6 +2250,7 @@ private class BrowserSession(
             }
             pendingUrl = target
             if (forward != null) pendingLoadFlags = GeckoSession.LOAD_FLAGS_REPLACE_HISTORY
+            if (modeChanged) pendingLoadFlags = pendingLoadFlags or GeckoSession.LOAD_FLAGS_BYPASS_CACHE
         }
         dispatchPendingLoad()
     }
@@ -2229,6 +2274,7 @@ private class BrowserSession(
     fun reload() = reload(bypassCache = false)
 
     fun reload(bypassCache: Boolean) {
+        if (syncDesktopMode()) return
         if (media != null) {
             PipSessionHost.stopExoForTab(id)
             mediaReload++
@@ -2335,6 +2381,7 @@ private class BrowserSession(
         replaceNextWebLocation = false
         ignoredPreviousLocation = null
         if (pageLoading || pendingUrl != null) session.stop()
+        applyDesktopSettings(false)
         nativeHome = useNativeFeed
         finishHomeLoading()
         media = null
@@ -2778,6 +2825,8 @@ private fun BrowserContent(
         }
     }
     var options by remember { mutableStateOf(false) }
+    var findInPage by remember(browser, browser.session, browser.findDocument, displayedUrl) { mutableStateOf(false) }
+    val showFindInPage = findInPage && browser.canFindInPage
     var addressFocused by remember { mutableStateOf(false) }
     val focus = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -2888,6 +2937,10 @@ private fun BrowserContent(
         when {
             nativeFullscreen -> nativeFullscreen = false
             webFullscreen -> browser.session.exitFullScreen()
+            showFindInPage -> {
+                keyboardController?.hide()
+                findInPage = false
+            }
             screen == Screen.Theme || screen == Screen.HttpVersions || screen == Screen.TlsCiphers || screen == Screen.Cookies -> screen = Screen.Settings
             screen == Screen.Certificate -> screen = Screen.Connection
             screen != Screen.Browser -> screen = Screen.Browser
@@ -2947,7 +3000,7 @@ private fun BrowserContent(
         }
     }
 
-    BackHandler(!inPip && (canNavigateBack || webFullscreen || nativeFullscreen ||
+    BackHandler(!inPip && (showFindInPage || canNavigateBack || webFullscreen || nativeFullscreen ||
         screen != Screen.Browser), onBack = back)
 
     Box(Modifier.fillMaxSize()) {
@@ -2970,6 +3023,7 @@ private fun BrowserContent(
                     else -> "Connection details"
                 }, back
             )
+            showFindInPage -> FindInPageBar(browser.session) { findInPage = false }
             else -> Row(
                 Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars).padding(horizontal = 2.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -3090,7 +3144,15 @@ private fun BrowserContent(
                                             )
                                         }
                                         DropdownMenuItem(
-                                            text = { Text("Desktop site") }, leadingIcon = { Icon(Icons.Default.Computer, null) },
+                                            text = { Text("Find in page") },
+                                            enabled = browser.canFindInPage,
+                                            leadingIcon = { Icon(Icons.Default.Search, null) },
+                                            onClick = { options = false; findInPage = true }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Desktop site") },
+                                            enabled = browser.displayUrl.toHttpUriOrNull() != null,
+                                            leadingIcon = { Icon(Icons.Default.Computer, null) },
                                             trailingIcon = { Checkbox(browser.desktop, onCheckedChange = null) },
                                             onClick = { options = false; browser.setDesktopMode(!browser.desktop) }
                                         )

@@ -244,10 +244,15 @@ internal fun String.normalizedHost(): String {
 }
 
 internal fun Uri.httpOriginKey(): String? {
-    val host = httpHost?.normalizedHost() ?: return null
     val scheme = scheme?.lowercase() ?: return null
-    val port = httpPort.takeIf { it != -1 } ?: if (scheme == "https") 443 else 80
-    return "$scheme://[$host]:$port"
+    val endpoint = httpEndpointKey() ?: return null
+    return "$scheme://$endpoint"
+}
+
+internal fun Uri.httpEndpointKey(): String? {
+    val host = httpHost?.normalizedHost() ?: return null
+    val port = httpPort.takeIf { it != -1 } ?: if (scheme.equals("https", true)) 443 else 80
+    return "[$host]:$port"
 }
 
 internal fun String.toHttpUriOrNull(): Uri? = Uri.parse(this).takeIf { uri ->
