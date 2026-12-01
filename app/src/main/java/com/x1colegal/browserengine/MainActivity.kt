@@ -848,8 +848,16 @@ private class BrowserTabs(
     private fun startInspector(extension: WebExtension?) {
         if (closed) return
         inspector = extension
-        extensionReady = true
-        extension?.setMessageDelegate(object : WebExtension.MessageDelegate {
+        fun finishStartup() {
+            if (closed || extensionReady) return
+            extensionReady = true
+            tabs.forEach { it.startInspector(extension) }
+        }
+        if (extension == null) {
+            finishStartup()
+            return
+        }
+        extension.setMessageDelegate(object : WebExtension.MessageDelegate {
             override fun onConnect(port: WebExtension.Port) {
                 mediaInspectorPort = port
                 port.setDelegate(object : WebExtension.PortDelegate {
@@ -873,10 +881,11 @@ private class BrowserTabs(
                         if (mediaInspectorPort === port) mediaInspectorPort = null
                     }
                 })
+                finishStartup()
                 tabs.mapNotNull { it.media?.url }.distinct().forEach(::probeMediaConnection)
             }
         }, "media_connection")
-        tabs.forEach { it.startInspector(extension) }
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(::finishStartup, 1_500L)
     }
 
     fun newTab(url: String = "", popup: Boolean = false, parentTabId: Long? = null): BrowserSession {
@@ -1876,7 +1885,13 @@ private class BrowserSession(
                         ) {
                             security = message
                             message.optString("url").toHttpUriOrNull()?.httpOriginKey()?.let { key ->
-                                originSecurity[key] = message
+                                val existing = originSecurity[key]
+                                val hasTlsOrHttp = message.optString("tls").isNotEmpty() ||
+                                    message.optString("cipher").isNotEmpty() ||
+                                    message.optString("http").isNotEmpty()
+                                if (hasTlsOrHttp || existing == null || existing.optString("tls").isEmpty()) {
+                                    originSecurity[key] = message
+                                }
                             }
                         }
                     }

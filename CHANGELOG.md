@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.11
+
+- Wait for `mainDocumentNetwork.start()` and `webRequest` listeners in the built-in Connection Inspector before dispatching initial tab loads so Service Workers do not intercept the first tab and hide TLS/HTTP/IP details.
+
 ## 3.10
 
 - Dim and uncheck the Desktop site checkbox when the action is unavailable.

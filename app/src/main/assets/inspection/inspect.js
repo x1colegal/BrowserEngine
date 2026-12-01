@@ -1,4 +1,3 @@
-browser.mainDocumentNetwork?.start();
 try { browser.clonedVideoPip?.start(); } catch (error) { console.error("Could not start the PiP selector", error); }
 
 const pageRequests = {urls: ["http://*/*", "https://*/*"], types: ["main_frame"]};
@@ -169,7 +168,10 @@ function connectMediaPort() {
   } catch (_) {}
 }
 
-connectMediaPort();
+(async () => {
+  try { await browser.mainDocumentNetwork?.start(); } catch (_) {}
+  connectMediaPort();
+})();
 
 browser.webRequest.onHeadersReceived.addListener(async request => {
   const details = {
