@@ -2,6 +2,10 @@
   font-family: "Times New Roman", Times, serif;
 }
 
+.browserengine-vjs-pip-fallback .vjs-picture-in-picture-control:is(.vjs-disabled, [disabled], [aria-disabled="true"]) {
+  display: none !important;
+}
+
 .video-js .browserengine-vjs-pip svg {
   display: block;
   fill: currentColor;

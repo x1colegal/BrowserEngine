@@ -1,6 +1,8 @@
 (() => {
   let port;
   let supported = false;
+  let pipCapabilityKnown = false;
+  let clonedPipSupported = false;
   let inPip = false;
   let clonedPip = false;
   let scheduled = false;
@@ -22,6 +24,153 @@
   let bigBtnClicked = false;
 
   const isAdPlaying = () => Boolean(document.querySelector(".ad-showing, .ad-interrupting"));
+
+  const pipTargetAttribute = "data-browserengine-pip-target";
+  let pagePipVideo = null;
+  let pagePipWindow = null;
+  let pendingPagePip = null;
+  let lastVideoState = "";
+  let shadowVideos = [];
+  const watchedVideoRoots = new WeakSet();
+  const watchedVideos = new WeakSet();
+
+  function findShadowVideos() {
+    const videos = [];
+    function visit(root) {
+      for (const host of root.querySelectorAll("*")) {
+        const shadow = host.shadowRoot;
+        if (!shadow) continue;
+        if (!watchedVideoRoots.has(shadow)) {
+          watchedVideoRoots.add(shadow);
+          new MutationObserver(queueRefresh).observe(shadow, {childList: true, subtree: true});
+        }
+        for (const video of shadow.querySelectorAll("video")) {
+          videos.push(video);
+          if (!watchedVideos.has(video)) {
+            watchedVideos.add(video);
+            for (const event of ["playing", "pause", "ended", "loadedmetadata", "emptied"]) {
+              video.addEventListener(event, reportVideoState);
+            }
+          }
+        }
+        visit(shadow);
+      }
+    }
+    visit(document);
+    shadowVideos = videos;
+  }
+
+  function currentVideo() {
+    const full = document.fullscreenElement;
+    const fullscreenVideo = full instanceof HTMLVideoElement ? full : full?.querySelector("video");
+    if (fullscreenVideo?.videoWidth) return fullscreenVideo;
+    const videos = [...document.querySelectorAll("video"), ...shadowVideos]
+      .filter(video => video.isConnected && video.videoWidth > 0);
+    return videos.find(video => !video.paused && !video.ended) || videos[0];
+  }
+
+  function reportVideoState() {
+    const video = pagePipVideo || currentVideo();
+    const state = {
+      action: "video_state",
+      width: video?.videoWidth || 0,
+      height: video?.videoHeight || 0,
+      playing: Boolean(video && !video.paused && !video.ended && !video.disablePictureInPicture)
+    };
+    const key = JSON.stringify(state);
+    if (port && key !== lastVideoState) {
+      lastVideoState = key;
+      send(state);
+    }
+  }
+
+  function notifyPagePip(active) {
+    const request = pendingPagePip;
+    if (active && request?.kind === "enter") {
+      clearTimeout(request.timeout);
+      pendingPagePip = null;
+      pagePipVideo = request.video;
+      pagePipVideo.removeAttribute(pipTargetAttribute);
+      const page = window.wrappedJSObject;
+      pagePipWindow = new page.EventTarget();
+      Object.defineProperties(pagePipWindow, {
+        width: {get: exportFunction(() => pagePipVideo?.clientWidth || 0, page)},
+        height: {get: exportFunction(() => pagePipVideo?.clientHeight || 0, page)}
+      });
+      const event = new page.Event("enterpictureinpicture");
+      Object.defineProperty(event, "pictureInPictureWindow", {value: pagePipWindow});
+      pagePipVideo.dispatchEvent(event);
+      request.resolve(pagePipWindow);
+    } else if (!active && pagePipVideo) {
+      const video = pagePipVideo;
+      pagePipVideo = null;
+      pagePipWindow = null;
+      video.dispatchEvent(new Event("leavepictureinpicture"));
+      if (request?.kind === "exit") {
+        clearTimeout(request.timeout);
+        pendingPagePip = null;
+        request.resolve();
+      }
+    }
+  }
+
+  function installPagePipApi() {
+    const page = window.wrappedJSObject;
+    const videoPrototype = page?.HTMLVideoElement?.prototype;
+    const documentPrototype = page?.Document?.prototype;
+    if (!videoPrototype || !documentPrototype || typeof exportFunction !== "function" ||
+        typeof videoPrototype.requestPictureInPicture === "function") return;
+
+    function queuePageRequest(kind, video, resolve, reject) {
+      if (!port || !supported || pendingPagePip) {
+        reject(new page.DOMException("Picture-in-picture is unavailable", "NotSupportedError"));
+        return;
+      }
+      if (video) video.setAttribute(pipTargetAttribute, "");
+      const timeout = setTimeout(() => {
+        pendingPagePip = null;
+        video?.removeAttribute(pipTargetAttribute);
+        reject(new page.DOMException("Picture-in-picture did not change", "AbortError"));
+      }, 5000);
+      pendingPagePip = {kind, video, resolve, reject, timeout};
+      if (video) {
+        send({action: "video_state", width: video.videoWidth, height: video.videoHeight,
+          playing: !video.paused && !video.ended});
+      }
+      send({action: kind === "enter" ? "page_pip" : "page_pip_exit"});
+    }
+
+    Object.defineProperties(documentPrototype, {
+      pictureInPictureEnabled: {configurable: true, get: exportFunction(() => !pipCapabilityKnown || clonedPipSupported, page)},
+      pictureInPictureElement: {configurable: true, get: exportFunction(() => pagePipVideo?.wrappedJSObject || pagePipVideo, page)},
+      exitPictureInPicture: {configurable: true, value: exportFunction(function() {
+        return new page.Promise(exportFunction((resolve, reject) => {
+          if (!pagePipVideo) return reject(new page.DOMException("No video is in picture-in-picture", "InvalidStateError"));
+          queuePageRequest("exit", null, resolve, reject);
+        }, page));
+      }, page)}
+    });
+    Object.defineProperty(videoPrototype, "requestPictureInPicture", {
+      configurable: true,
+      value: exportFunction(function() {
+        const video = this;
+        return new page.Promise(exportFunction((resolve, reject) => {
+          if (!video.isConnected || !video.videoWidth || video.disablePictureInPicture ||
+              video.hasAttribute("disablepictureinpicture")) {
+            return reject(new page.DOMException("Video is not eligible", "InvalidStateError"));
+          }
+          if (navigator.userActivation && !navigator.userActivation.isActive) {
+            return reject(new page.DOMException("A user gesture is required", "NotAllowedError"));
+          }
+          queuePageRequest("enter", video, resolve, reject);
+        }, page));
+      }, page)
+    });
+  }
+
+  let pagePipApiFailed = false;
+  try { installPagePipApi(); } catch (_) { pagePipApiFailed = true; }
+
 
   function tryAutoPlay(v) {
     if (!v || !v.paused || v.ended) return;
@@ -188,6 +337,16 @@
       const connection = browser.runtime.connectNative("video");
       port = connection;
       connection.onMessage.addListener(message => {
+        if (message?.action === "page_pip_rejected") {
+          const request = pendingPagePip;
+          pendingPagePip = null;
+          if (request) {
+            request.video?.removeAttribute(pipTargetAttribute);
+            clearTimeout(request.timeout);
+            request.reject(new window.wrappedJSObject.DOMException("Android rejected picture-in-picture", "AbortError"));
+          }
+          return;
+        }
         if (message?.action === "pip_boot") {
           bootPip = true;
           bootSeekSec = Number(message.seekSec) || 0;
@@ -230,7 +389,12 @@
           }
           return;
         }
+        if (!pipCapabilityKnown && pagePipApiFailed) {
+          send({action: "page_pip_diagnostic", stage: "page_api_install_failed"});
+        }
+        pipCapabilityKnown = true;
         supported = message.supported;
+        clonedPipSupported = Boolean(message.clonedPipSupported);
         const wasClonedPip = clonedPip;
         clonedPip = Boolean(message.clonedPip);
         document.documentElement?.classList.toggle("browserengine-cloned-pip", clonedPip);
@@ -254,12 +418,23 @@
           }
         }
         if (inPip !== message.inPip) presentPip(message.inPip);
+        notifyPagePip(Boolean(message.pipActive));
+        reportVideoState();
         queueRefresh();
       });
       connection.onDisconnect.addListener(() => {
         if (port !== connection) return;
         port = null;
         supported = false;
+        lastVideoState = "";
+        if (pendingPagePip) {
+          const request = pendingPagePip;
+          pendingPagePip = null;
+          clearTimeout(request.timeout);
+          request.video?.removeAttribute(pipTargetAttribute);
+          request.reject(new window.wrappedJSObject.DOMException("PiP was disconnected", "AbortError"));
+        }
+        notifyPagePip(false);
         presentPip(false);
         queueRefresh();
       });
@@ -289,11 +464,24 @@
 
   function refresh() {
     scheduled = false;
+    if (clonedPipSupported) {
+      findShadowVideos();
+      reportVideoState();
+    }
     for (const bar of document.querySelectorAll(".video-js .vjs-control-bar")) {
       const player = bar.closest(".video-js");
       if (!player?.querySelector("video")) continue;
       let button = bar.querySelector(".browserengine-vjs-pip");
-      if (supported && !button) {
+      const playerButton = bar.querySelector(
+        ".vjs-picture-in-picture-control:not(.vjs-hidden):not(.vjs-disabled):not([disabled]):not([aria-disabled='true']):not([hidden])"
+      );
+      const useFallback = supported && (!playerButton || getComputedStyle(playerButton).display === "none");
+      bar.classList.toggle("browserengine-vjs-pip-fallback", useFallback);
+      if (!useFallback) {
+        button?.remove();
+        continue;
+      }
+      if (!button) {
         button = makePipButton(player);
         bar.insertBefore(button, bar.querySelector(".vjs-fullscreen-control"));
       }
@@ -303,7 +491,6 @@
         button.setAttribute("aria-label", button.title);
         button.style.color = clonedPip ? "#8ab4f8" : "";
       }
-      if (!supported) button?.remove();
     }
   }
 
@@ -545,12 +732,22 @@
   window.addEventListener("beforeunload", () => { if (draftLogin?.password) commitDraft(document); });
 
   connect();
+  document.addEventListener("DOMContentLoaded", queueRefresh, {once: true});
   window.addEventListener("pageshow", () => { if (!port) connect(); });
   window.addEventListener("pagehide", () => {
     if (draftLogin?.password) commitDraft(document);
     const previous = port;
     port = null;
     previous?.disconnect();
+    const request = pendingPagePip;
+    pendingPagePip = null;
+    if (request) {
+      clearTimeout(request.timeout);
+      request.video?.removeAttribute(pipTargetAttribute);
+      request.reject(new window.wrappedJSObject.DOMException("The page was hidden", "AbortError"));
+    }
+    notifyPagePip(false);
+    lastVideoState = "";
     presentPip(false);
   });
   document.addEventListener("timeupdate", event => {
@@ -581,12 +778,22 @@
     }
   }, true);
 
+  for (const event of ["playing", "pause", "ended", "loadedmetadata", "emptied", "fullscreenchange"]) {
+    document.addEventListener(event, reportVideoState, true);
+  }
   document.addEventListener("fullscreenchange", queueRefresh);
-  new MutationObserver(() => {
+  new MutationObserver(mutations => {
+    if (mutations.every(mutation => mutation.type === "attributes" &&
+        !mutation.target.matches?.(".vjs-picture-in-picture-control"))) return;
     queueRefresh();
     if (bootPip) applyBootToVideo(pipVideo || document.querySelector("video"));
     if (draftLogin?.password && activePassField && !document.contains(activePassField)) {
       commitDraft(document);
     }
-  }).observe(document, {childList: true, subtree: true});
+  }).observe(document, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["class", "disabled", "aria-disabled", "hidden", "style"]
+  });
 })();

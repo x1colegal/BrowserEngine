@@ -37,6 +37,7 @@ internal object PipSessionHost {
     var stopExo: (() -> Unit)? = null
     var onAction: ((Boolean) -> Unit)? = null
     var onClosed: ((Boolean) -> Unit)? = null
+    var onWebPipEntered: (() -> Unit)? = null
     var onExoClosed: ((Long, Boolean) -> Unit)? = null
     var closePip: (() -> Unit)? = null
 
@@ -122,17 +123,13 @@ class PipActivity : Activity() {
 
             PlaybackPreferences.load(this)
             val renderersFactory = PlaybackPreferences.createRenderersFactory(this)
-            val builder = ExoPlayer.Builder(this, renderersFactory)
-            if (url.toHttpUriOrNull() != null) {
-                val executor = org.mozilla.geckoview.GeckoWebExecutor(BrowserRuntime.get(applicationContext))
-                val agent = intent.getStringExtra("userAgent") ?: BrowserNetwork.agent(false)
-                val referer = intent.getStringExtra("referer")
-                val dataSource = com.google.android.exoplayer2.upstream.DataSource.Factory {
-                    GeckoMediaDataSource(executor, agent, referer)
-                }
-                builder.setMediaSourceFactory(com.google.android.exoplayer2.source.DefaultMediaSourceFactory(dataSource))
-            }
-            val exo = builder.build().apply {
+            val executor = org.mozilla.geckoview.GeckoWebExecutor(BrowserRuntime.get(applicationContext))
+            val agent = intent.getStringExtra("userAgent") ?: BrowserNetwork.agent(false)
+            val referer = intent.getStringExtra("referer")
+            val dataSource = geckoPlaybackDataSource(this, executor, agent, referer)
+            val exo = ExoPlayer.Builder(this, renderersFactory)
+                .setMediaSourceFactory(com.google.android.exoplayer2.source.DefaultMediaSourceFactory(dataSource))
+                .build().apply {
                 setMediaItem(
                     MediaItem.Builder()
                         .setUri(url)
@@ -304,6 +301,9 @@ class PipActivity : Activity() {
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration?) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         if (isInPictureInPictureMode) {
+            if (attachedSession != null && PipSessionHost.session === attachedSession) {
+                PipSessionHost.onWebPipEntered?.invoke()
+            }
             attachedSession?.setActive(true)
             attachedSession?.setFocused(true)
             updateParams()
@@ -356,6 +356,7 @@ class PipActivity : Activity() {
         PipSessionHost.stopExo = null
         PipSessionHost.onAction = null
         PipSessionHost.onClosed = null
+        PipSessionHost.onWebPipEntered = null
         PipSessionHost.onExoClosed = null
         PipSessionHost.closePip = null
         attachedSession?.let { s ->

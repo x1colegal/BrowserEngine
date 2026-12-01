@@ -101,8 +101,8 @@ android {
         applicationId = "com.x1colegal.browserengine"
         minSdk = 21
         targetSdk = 36
-        versionCode = 38
-        versionName = "3.6"
+        versionCode = 39
+        versionName = "3.7"
     }
     flavorDimensions += "engine"
     productFlavors {
@@ -136,6 +136,8 @@ dependencies {
     implementation("androidx.work:work-runtime:2.10.1")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
+    implementation("org.jsoup:jsoup:1.18.3")
+    implementation("com.caverock:androidsvg-aar:1.4")
     "legacyImplementation"("org.mozilla.geckoview:geckoview:143.0.20251003115653")
     "modernImplementation"("org.mozilla.geckoview:geckoview-nightly:+")
     implementation("com.google.android.exoplayer:exoplayer-core:2.19.1")

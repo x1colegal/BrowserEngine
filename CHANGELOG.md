@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.7
+
+- Reorder Home shortcuts by holding and dragging. Neighboring shortcuts make space as you move, and the shortcut animates into place when dropped. Keep Add shortcut outside the reorder area.
+- Load declared favicons for Home shortcuts and tab cards, fall back to the standard favicon path, and cache icons separately by scheme, host, and port. Preserve logo proportions and round opaque corners.
+- Support site-provided Picture-in-Picture buttons for videos in open Shadow DOM on Modern. Keep the browser usable in a separate window and avoid duplicate controls in Video.js.
+- Route HTTP and HTTPS media requests, including remote segments referenced by local playlists, through Gecko in the tab player and in Picture-in-Picture.
+- Skip intermediate automatic redirects in tab history and release the temporary navigation cover when Gecko omits a paint event after reporting the destination.
+- Open web image and link options only after a stationary long press on the page.
+- Recommend BrowserEngine Modern when Legacy is opened on Android 8 or later.
+
 ## 3.6
 
 - Track Home, web pages, local content, and ExoPlayer entries in each tab's in-memory navigation history.

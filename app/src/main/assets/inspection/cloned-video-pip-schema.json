@@ -1,0 +1,8 @@
+[
+  {
+    "namespace": "clonedVideoPip",
+    "functions": [
+      {"name": "start", "type": "function", "parameters": []}
+    ]
+  }
+]

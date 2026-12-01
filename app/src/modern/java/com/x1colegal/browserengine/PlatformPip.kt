@@ -40,7 +40,7 @@ internal object PlatformPip {
     fun request(session: GeckoSession, onFallback: () -> Unit = {}) {
         val result: GeckoResult<Void> = session.sessionPictureInPicture.request()
         result.accept(
-            { /* onEnterPictureInPicture will fire when cloning is ready */ },
+            { onFallback() },
             { onFallback() }
         )
     }

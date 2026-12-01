@@ -8,18 +8,22 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalOverscrollConfiguration
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -54,24 +58,37 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.window.PopupProperties
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -416,8 +433,7 @@ internal fun NativeHomeScreen(
             item(key = "pinned_sites", contentType = "pinned_sites") {
                 PinnedSitesGrid(
                     onOpenUrl = navigate,
-                    executor = executor,
-                    sessionClient = sessionClient
+                    executor = executor
                 )
             }
             if (loading && sections == null) {
@@ -1208,80 +1224,149 @@ private fun rememberRemoteImageState(
     return image to loading
 }
 
+@Composable
+internal fun SiteFavicon(bitmap: ImageBitmap, description: String?, modifier: Modifier) {
+    val opaqueBorder = remember(bitmap) {
+        val pixels = bitmap.toPixelMap()
+        (0 until pixels.width).all { x ->
+            pixels[x, 0].alpha == 1f && pixels[x, pixels.height - 1].alpha == 1f
+        } && (0 until pixels.height).all { y ->
+            pixels[0, y].alpha == 1f && pixels[pixels.width - 1, y].alpha == 1f
+        }
+    }
+    BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
+        val ratio = bitmap.width.toFloat() / bitmap.height
+        val width = minOf(maxWidth, maxHeight * ratio)
+        val height = width / ratio
+        val icon = Modifier.size(width, height)
+        Image(
+            bitmap = bitmap,
+            contentDescription = description,
+            contentScale = ContentScale.Fit,
+            modifier = if (opaqueBorder) icon.clip(RoundedCornerShape(percent = 18)) else icon
+        )
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PinnedSitesGrid(
     onOpenUrl: (String) -> Unit,
-    executor: GeckoWebExecutor,
-    sessionClient: HomeSessionClient
+    executor: GeckoWebExecutor
 ) {
     val context = LocalContext.current.applicationContext
     var sites by remember { mutableStateOf(loadPinnedSites(context)) }
     var editingIndex by remember { mutableStateOf<Int?>(null) }
     var menuIndex by remember { mutableStateOf<Int?>(null) }
+    var holdingShortcut by remember { mutableStateOf(false) }
     var showAddDialog by remember { mutableStateOf(false) }
+    val shortcutScroll = rememberScrollState()
+    val shortcutScope = rememberCoroutineScope()
+    var draggingIndex by remember { mutableStateOf<Int?>(null) }
+    var dragX by remember { mutableFloatStateOf(0f) }
+    var dropIndex by remember { mutableStateOf<Int?>(null) }
+    var settlingShortcut by remember { mutableStateOf(false) }
+    var initialScroll by remember { mutableIntStateOf(0) }
+
+    var edgePull by remember { mutableFloatStateOf(0f) }
+    val pullLimit = with(LocalDensity.current) { 56.dp.toPx() }
+    val edgeScroll = remember(shortcutScroll, pullLimit) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source != NestedScrollSource.Drag || edgePull * available.x >= 0f) return Offset.Zero
+                val delta = available.x.coerceIn(-kotlin.math.abs(edgePull), kotlin.math.abs(edgePull))
+                edgePull += delta
+                return Offset(delta, 0f)
+            }
+
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (source != NestedScrollSource.Drag || available.x == 0f) return Offset.Zero
+                edgePull = (edgePull + available.x).coerceIn(-pullLimit * 4f, pullLimit * 4f)
+                return Offset(available.x, 0f)
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                if (edgePull == 0f) return Velocity.Zero
+                animate(edgePull, 0f, animationSpec = spring()) { value, _ -> edgePull = value }
+                return Velocity(available.x, 0f)
+            }
+        }
+    }
+
+    fun moveShortcut(from: Int, to: Int) {
+        if (from !in sites.indices || to !in sites.indices) return
+        val ordered = sites.toMutableList().apply { add(to, removeAt(from)) }
+        sites = ordered
+        savePinnedSites(context, ordered)
+        menuIndex = null
+    }
 
     BoxWithConstraints(
         modifier = Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(top = 8.dp)
     ) {
+        val gap = 8.dp
         val tileWidth = ((maxWidth - 24.dp) / 4).coerceAtLeast(72.dp)
+        val stridePx = with(LocalDensity.current) { (tileWidth + gap).toPx() }
+        val viewportPx = with(LocalDensity.current) { maxWidth.toPx() }
+        val logicalDirection = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1f else -1f
+        val scrollStep = with(LocalDensity.current) { 7.dp.toPx() }
+        fun dragTranslation(from: Int): Float {
+            val logicalOffset = dragX * logicalDirection + (shortcutScroll.value - initialScroll)
+            return logicalOffset.coerceIn(-from * stridePx, (sites.lastIndex - from) * stridePx) * logicalDirection
+        }
+
+        fun targetFor(from: Int) = (from + kotlin.math.round(dragTranslation(from) * logicalDirection / stridePx).toInt())
+            .coerceIn(sites.indices)
+
+        fun finishDrag(from: Int, to: Int) {
+            dropIndex = to
+            settlingShortcut = true
+            shortcutScope.launch {
+                val scrollOffset = (shortcutScroll.value - initialScroll) * logicalDirection
+                val startX = dragTranslation(from) - scrollOffset
+                val targetX = (to - from) * stridePx * logicalDirection - scrollOffset
+                animate(startX, targetX, animationSpec = tween(180)) { value, _ -> dragX = value }
+                if (from != to) moveShortcut(from, to)
+                dragX = 0f
+                dropIndex = null
+                draggingIndex = null
+                settlingShortcut = false
+            }
+        }
+
+        LaunchedEffect(draggingIndex, settlingShortcut, viewportPx) {
+            val from = draggingIndex ?: return@LaunchedEffect
+            if (settlingShortcut) return@LaunchedEffect
+            while (true) {
+                withFrameNanos { }
+                val center = from * stridePx + stridePx / 2 + dragX * logicalDirection - initialScroll
+                val edge = stridePx * 0.7f
+                when {
+                    center < edge && shortcutScroll.canScrollBackward -> shortcutScroll.scrollBy(-scrollStep)
+                    center > viewportPx - edge && shortcutScroll.canScrollForward -> shortcutScroll.scrollBy(scrollStep)
+                }
+                dropIndex = targetFor(from)
+            }
+        }
+
         val items = sites.mapIndexed { idx, site -> idx to site } + listOf(-1 to null)
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            for ((idx, site) in items) {
-                if (site == null) {
-                    Column(
-                        modifier = Modifier
-                            .width(tileWidth)
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { showAddDialog = true }
-                            .padding(vertical = 8.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Surface(
-                            modifier = Modifier.size(48.dp),
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.surfaceVariant
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text("+", style = MaterialTheme.typography.titleLarge)
-                            }
-                        }
-                        Text(
-                            "Add shortcut",
-                            style = MaterialTheme.typography.labelSmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                } else {
-                    val isMenuOpen = menuIndex == idx
-                    val scale by animateFloatAsState(if (isMenuOpen) 0.92f else 1f, label = "shortcut_scale")
-                    val faviconUrl = remember(site.first) {
-                        runCatching {
-                            val uri = android.net.Uri.parse(site.first)
-                            val scheme = uri.scheme ?: "https"
-                            val host = uri.host
-                            if (!host.isNullOrBlank()) "$scheme://$host/favicon.ico" else null
-                        }.getOrNull()
-                    }
-                    val (favicon, _) = rememberRemoteImageState(faviconUrl, executor, sessionClient)
-                    Box(modifier = Modifier.width(tileWidth)) {
+        CompositionLocalProvider(LocalOverscrollConfiguration provides null) {
+            Row(
+                modifier = Modifier.fillMaxWidth()
+                    .nestedScroll(edgeScroll)
+                    .horizontalScroll(shortcutScroll)
+                    .graphicsLayer {
+                        translationX = edgePull / (2f + kotlin.math.abs(edgePull) / pullLimit)
+                    },
+                horizontalArrangement = Arrangement.spacedBy(gap)
+            ) {
+                for ((idx, site) in items) {
+                    if (site == null) {
                         Column(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .graphicsLayer {
-                                    scaleX = scale
-                                    scaleY = scale
-                                }
+                                .width(tileWidth)
                                 .clip(RoundedCornerShape(12.dp))
-                                .combinedClickable(
-                                    onClick = { onOpenUrl(site.first) },
-                                    onLongClick = { menuIndex = idx }
-                                )
+                                .clickable { showAddDialog = true }
                                 .padding(vertical = 8.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -1289,52 +1374,142 @@ private fun PinnedSitesGrid(
                             Surface(
                                 modifier = Modifier.size(48.dp),
                                 shape = CircleShape,
-                                color = MaterialTheme.colorScheme.secondaryContainer
+                                color = MaterialTheme.colorScheme.surfaceVariant
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
-                                    if (favicon != null) {
-                                        Image(
-                                            bitmap = favicon,
-                                            contentDescription = site.second,
-                                            modifier = Modifier.size(28.dp).clip(CircleShape),
-                                            contentScale = ContentScale.Crop
-                                        )
-                                    } else {
-                                        Text(
-                                            site.second.firstOrNull()?.uppercase() ?: "?",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer
-                                        )
-                                    }
+                                    Text("+", style = MaterialTheme.typography.titleLarge)
                                 }
                             }
                             Text(
-                                site.second,
+                                "Add shortcut",
                                 style = MaterialTheme.typography.labelSmall,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        DropdownMenu(
-                            expanded = isMenuOpen,
-                            onDismissRequest = { menuIndex = null }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Edit shortcut") },
-                                onClick = {
-                                    menuIndex = null
-                                    editingIndex = idx
+                    } else {
+                        val isMenuOpen = menuIndex == idx
+                        val dragging = draggingIndex == idx
+                        val scale by animateFloatAsState(
+                            if (dragging && !settlingShortcut) 0.8f else if (isMenuOpen) 0.92f else 1f,
+                            animationSpec = tween(170),
+                            label = "shortcut_scale"
+                        )
+                        val from = draggingIndex
+                        val to = dropIndex
+                        val shift = when {
+                            from == null || to == null -> 0f
+                            idx > from && idx <= to -> -stridePx * logicalDirection
+                            idx < from && idx >= to -> stridePx * logicalDirection
+                            else -> 0f
+                        }
+                        val neighborShift by key(site, idx) {
+                            animateFloatAsState(shift, animationSpec = tween(150), label = "shortcut_slot")
+                        }
+                        val history = remember(context) { BrowserHistory.get(context) }
+                        val favicon = history.iconFor(site.first)
+                        LaunchedEffect(site.first, executor) { history.ensureFavicon(site.first, executor) }
+                        Box(modifier = Modifier.width(tileWidth).zIndex(if (dragging) 1f else 0f)) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .pointerInput(sites, idx, stridePx, viewportPx, logicalDirection) {
+                                        detectDragGesturesAfterLongPress(
+                                            onDragStart = {
+                                                if (!settlingShortcut) {
+                                                    holdingShortcut = true
+                                                    menuIndex = idx
+                                                    dragX = 0f
+                                                    initialScroll = shortcutScroll.value
+                                                }
+                                            },
+                                            onDrag = { change, movement ->
+                                                change.consume()
+                                                if (!settlingShortcut) {
+                                                    dragX += movement.x
+                                                    if (draggingIndex == null && kotlin.math.abs(dragX) >= viewConfiguration.touchSlop) {
+                                                        draggingIndex = idx
+                                                        menuIndex = null
+                                                    }
+                                                    if (draggingIndex == idx) dropIndex = targetFor(idx)
+                                                }
+                                            },
+                                            onDragEnd = {
+                                                holdingShortcut = false
+                                                if (draggingIndex == idx && !settlingShortcut) {
+                                                    finishDrag(idx, targetFor(idx))
+                                                }
+                                            },
+                                            onDragCancel = {
+                                                holdingShortcut = false
+                                                menuIndex = null
+                                                if (draggingIndex == idx && !settlingShortcut) finishDrag(idx, idx)
+                                            }
+                                        )
+                                    }
+                                    .graphicsLayer {
+                                        scaleX = scale
+                                        scaleY = scale
+                                        translationX = if (dragging) dragTranslation(idx) else neighborShift
+                                    }
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { onOpenUrl(site.first) }
+                                    .semantics {
+                                        onLongClick(label = "Shortcut options") { menuIndex = idx; true }
+                                    }
+                                    .padding(vertical = 8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Surface(
+                                    modifier = Modifier.size(48.dp),
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.secondaryContainer
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        if (favicon != null) {
+                                            SiteFavicon(favicon, site.second, Modifier.size(28.dp))
+                                        } else {
+                                            Text(
+                                                site.second.firstOrNull()?.uppercase() ?: "?",
+                                                style = MaterialTheme.typography.titleMedium,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                            )
+                                        }
+                                    }
                                 }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Remove") },
-                                onClick = {
-                                    menuIndex = null
-                                    val updated = sites.toMutableList().apply { removeAt(idx) }
-                                    sites = updated
-                                    savePinnedSites(context, updated)
-                                }
-                            )
+                                Text(
+                                    site.second,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = isMenuOpen,
+                                onDismissRequest = { menuIndex = null },
+                                properties = PopupProperties(
+                                    focusable = !holdingShortcut,
+                                    dismissOnClickOutside = !holdingShortcut
+                                )
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Edit shortcut") },
+                                    onClick = {
+                                        menuIndex = null
+                                        editingIndex = idx
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Remove") },
+                                    onClick = {
+                                        menuIndex = null
+                                        val updated = sites.toMutableList().apply { removeAt(idx) }
+                                        sites = updated
+                                        savePinnedSites(context, updated)
+                                    }
+                                )
+                            }
                         }
                     }
                 }

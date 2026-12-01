@@ -14,7 +14,9 @@ import android.os.Bundle
 import android.util.Rational
 import android.graphics.Bitmap
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.widget.ImageButton
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -116,7 +118,6 @@ import com.google.android.exoplayer2.PlaybackException
 import com.google.android.exoplayer2.Player
 import com.google.android.exoplayer2.source.DefaultMediaSourceFactory
 import com.google.android.exoplayer2.ui.PlayerView
-import com.google.android.exoplayer2.upstream.DataSource
 import org.json.JSONObject
 import org.json.JSONArray
 import org.mozilla.geckoview.ContentBlocking
@@ -264,6 +265,23 @@ class MainActivity : ComponentActivity() {
             val tab = browser.current
             LaunchedEffect(pictureInPicture, tab, tab?.webMediaSession, tab?.webPlaying, tab?.webFeatures) {
                 updatePipControls()
+            }
+            val warningSettings = remember { AppPrefs.get(applicationContext, BROWSER_PREFERENCES) }
+            var showLegacyWarning by rememberSaveable {
+                mutableStateOf(BuildConfig.FLAVOR == "legacy" && Build.VERSION.SDK_INT >= 26 &&
+                    !warningSettings.getBoolean("legacy_warning_dismissed", false))
+            }
+            if (showLegacyWarning && !discontinued) {
+                MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
+                    LegacyBuildWarning(
+                        onDismiss = { showLegacyWarning = false },
+                        onDismissPermanently = {
+                            warningSettings.edit().putBoolean("legacy_warning_dismissed", true).apply()
+                            showLegacyWarning = false
+                        }
+                    )
+                }
+                return@setContent
             }
             BrowserScreen(
                 browser, this, supportsPip, pictureInPicture, ::enterVideoPip,
@@ -480,8 +498,17 @@ class MainActivity : ComponentActivity() {
 
     private fun enterCurrentVideoPip(deferLaunch: Boolean = false): Boolean {
         val tab = browser.current ?: return false
-        if (tab.media == null) return false
-        return enterExoPip(tab, deferLaunch = deferLaunch)
+        if (tab.media != null) return enterExoPip(tab, deferLaunch = deferLaunch)
+        val eligibleWebVideo = tab.webVideoPlaying || tab.webPlaying ||
+            (tab.fullscreen && tab.webVideoAspect != null)
+        if (Build.VERSION.SDK_INT < 26 || !supportsPip || isInPictureInPictureMode ||
+            tab.nativeHome || tab.url.isEmpty() || !eligibleWebVideo
+        ) return false
+        if (tab.pendingClonedPip || tab.pipSession != null) return true
+        val aspect = tab.webVideoAspect ?: tab.fullscreenAspect
+        if (!PlatformPip.isSupported) return enterVideoPip(aspect)
+        tab.requestClonedPip()
+        return true
     }
 
     @RequiresApi(26)
@@ -514,16 +541,7 @@ class MainActivity : ComponentActivity() {
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         if (PipSessionHost.session != null || PipSessionHost.exoActive) return
-        if (!enterCurrentVideoPip(deferLaunch = true) && Build.VERSION.SDK_INT >= 26 && supportsPip && !isInPictureInPictureMode) {
-            val current = browser.current
-            if (current != null && !current.nativeHome && current.webPlaying) {
-                if (PlatformPip.isSupported) {
-                    current.requestClonedPip { enterVideoPip(current.fullscreenAspect) }
-                } else {
-                    enterVideoPip(current.fullscreenAspect)
-                }
-            }
-        }
+        enterCurrentVideoPip(deferLaunch = true)
     }
 
     private var pipAndroidMediaSession: android.media.session.MediaSession? = null
@@ -1085,6 +1103,43 @@ private class BrowserTabs(
     }
 }
 
+private class BrowserGeckoView(context: Context) : GeckoView(context) {
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private var pressStartedAt = -1L
+    private var pressX = 0f
+    private var pressY = 0f
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                pressStartedAt = event.eventTime
+                pressX = event.x
+                pressY = event.y
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = event.x - pressX
+                val dy = event.y - pressY
+                if (dx * dx + dy * dy > touchSlop * touchSlop) resetContextPress()
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN ->
+                resetContextPress()
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
+    fun resetContextPress() {
+        pressStartedAt = -1L
+    }
+
+    fun consumeContextPress(): Boolean {
+        if (!isShown || !hasWindowFocus() || pressStartedAt < 0 ||
+            android.os.SystemClock.uptimeMillis() - pressStartedAt < ViewConfiguration.getLongPressTimeout()
+        ) return false
+        resetContextPress()
+        return true
+    }
+}
+
 internal data class ContextMenuTarget(val imageUrl: String? = null, val linkUrl: String? = null)
 
 private class BrowserSession(
@@ -1116,6 +1171,7 @@ private class BrowserSession(
     private var navigationHistory by mutableStateOf(TabNavigationHistory<TabDestination>())
     private var replaceNextWebLocation = false
     private var ignoredPreviousLocation: String? = null
+    private var automaticWebRedirect: String? = null
     private var webLocationObserved = false
     var awaitingPageFrame by mutableStateOf(false)
         private set
@@ -1131,11 +1187,22 @@ private class BrowserSession(
         awaitingPageFrame = true
     }
 
+    private fun notePageFrameLocation() {
+        if (pageFrameLocationSeen) return
+        pageFrameLocationSeen = true
+        if (!awaitingPageFrame) return
+        val generation = pageFrameGeneration
+        // A restored document can omit paint callbacks or deliver them before its location.
+        pageFrameHandler.postDelayed({
+            if (pageFrameGeneration == generation && pageFrameLocationSeen) awaitingPageFrame = false
+        }, 1_500L)
+    }
+
     private fun revealPageAfterFrame() {
         if (!awaitingPageFrame || !pageFrameLocationSeen) return
         val generation = pageFrameGeneration
         val view = attachedWebView
-        if (view == null) {
+        if (view == null || !view.isAttachedToWindow) {
             awaitingPageFrame = false
         } else {
             view.postOnAnimation {
@@ -1263,6 +1330,12 @@ private class BrowserSession(
         private set
     var webPlaying by mutableStateOf(false)
         private set
+    var webVideoPlaying by mutableStateOf(false)
+        private set
+    var webVideoAspect: Rational? = null
+        private set
+    var webPipExitRequested by mutableStateOf(false)
+    var pageVideoPipRequested = false
     var webMediaSession by mutableStateOf<MediaSession?>(null)
         private set
     var webFeatures by mutableLongStateOf(MediaSession.Feature.NONE)
@@ -1276,7 +1349,7 @@ private class BrowserSession(
     var thumbnail by mutableStateOf<Bitmap?>(null)
         private set
     var webPipReturnTick by mutableIntStateOf(0)
-    private var attachedWebView: GeckoView? = null
+    private var attachedWebView: BrowserGeckoView? = null
     private var allowNewSession = false
     private val pendingNavigationUrls = mutableListOf<String>()
     private var extensionReady = false
@@ -1318,6 +1391,7 @@ private class BrowserSession(
 
     fun clearPipSession() {
         pendingClonedPip = false
+        clonedPipVisible = false
         val old = pipSession
         pipSession = null
         if (old != null && PipSessionHost.session === old) {
@@ -1328,13 +1402,21 @@ private class BrowserSession(
     }
 
     private var discardClonedPip = false
+    private var clonedPipVisible = false
+
+    fun confirmClonedPip(cloned: GeckoSession) {
+        if (pipSession !== cloned) return
+        clonedPipVisible = true
+        updateWebPip(supported = true, inPip = false)
+    }
 
     private fun cancelClonedPipRequest() {
         discardClonedPip = true
         webPipRequested = false
     }
 
-    fun requestClonedPip(onFallback: () -> Unit = {}) {
+    fun requestClonedPip(onFailure: () -> Unit = {}) {
+        if (pendingClonedPip || pipSession != null) return
         discardClonedPip = false
         pendingClonedPip = true
         updateWebPip(supported = true, inPip = false, clonedPip = true)
@@ -1342,7 +1424,7 @@ private class BrowserSession(
             if (!pendingClonedPip) return@request
             pendingClonedPip = false
             updateWebPip(supported = true, inPip = false, clonedPip = false)
-            onFallback()
+            onFailure()
         }
     }
 
@@ -1459,7 +1541,7 @@ private class BrowserSession(
                 geckoLocation = url
                 if (homeEntryActive || media != null) return
                 if (url != null && (url == this@BrowserSession.url || url != ignoredPreviousLocation && url != "about:blank")) {
-                    pageFrameLocationSeen = true
+                    notePageFrameLocation()
                     if (restoringGeckoHistory && url == this@BrowserSession.url) {
                         restoringGeckoHistory = false
                         revealPageAfterFrame()
@@ -1469,7 +1551,13 @@ private class BrowserSession(
                 val current = navigationHistory.current as? TabDestination.Page
                 if (url == ignoredPreviousLocation && current?.url != url) return
                 if (current?.failed == true && !replaceNextWebLocation) return
-                recordWebDestination(url)
+                if (automaticWebRedirect == url && current != null) {
+                    // Redirecting documents must not remain between the user and the previous page.
+                    navigationHistory = navigationHistory.replaceCurrent(TabDestination.Page(url))
+                    automaticWebRedirect = null
+                } else {
+                    recordWebDestination(url)
+                }
                 webLocationObserved = true
                 if (pageLoading) replaceNextWebLocation = true
                 val changed = this@BrowserSession.url != url
@@ -1495,6 +1583,15 @@ private class BrowserSession(
                     }
                 } else {
                     allowNewSession = false
+                    val source = geckoLocation
+                    val currentPage = navigationHistory.current as? TabDestination.Page
+                    automaticWebRedirect = request.uri.takeIf { target ->
+                        !request.hasUserGesture && target.toHttpUriOrNull() != null &&
+                            (request.isRedirect && automaticWebRedirect != null ||
+                                source != null && source != target &&
+                                (request.triggerUri?.sameOriginAs(source) == true ||
+                                    request.isRedirect && currentPage?.url == source))
+                    }
                     if (!request.isRedirect) pendingNavigationUrls.clear()
                     pendingNavigationUrls.add(request.uri)
                 }
@@ -1569,6 +1666,9 @@ private class BrowserSession(
                     if (current?.failed == true && current.url == url) replaceNextWebLocation = true
                     rejectedCertificate = null
                     modePageStarted = true
+                    attachedWebView?.resetContextPress()
+                    downloadChoice = null
+                    mediaChoice = null
                     traceConnection("start")
                     traceMode("pageStart")
                     this@BrowserSession.url = url
@@ -1578,6 +1678,8 @@ private class BrowserSession(
                     fullscreen = false
                     webPipRequested = false
                     webPlaying = false
+                    webVideoPlaying = false
+                    webVideoAspect = null
                     webMediaSession = null
                     webFeatures = MediaSession.Feature.NONE
                     fullscreenAspect = Rational(16, 9)
@@ -1701,6 +1803,9 @@ private class BrowserSession(
                 session: GeckoSession, screenX: Int, screenY: Int,
                 element: GeckoSession.ContentDelegate.ContextElement
             ) {
+                if (session !== this@BrowserSession.session || homeEntryActive || media != null ||
+                    attachedWebView?.consumeContextPress() != true
+                ) return
                 val source = element.srcUri?.takeIf { it.toHttpUriOrNull() != null }
                 if (source != null && (element.type == GeckoSession.ContentDelegate.ContextElement.TYPE_VIDEO ||
                     element.type == GeckoSession.ContentDelegate.ContextElement.TYPE_AUDIO)
@@ -1776,6 +1881,27 @@ private class BrowserSession(
                             if (message == "pip") webPipRequested = true
                             else if (message is JSONObject) {
                                 when (message.optString("action")) {
+                                    "page_pip" -> {
+                                        if (media == null && !homeEntryActive && url.isNotEmpty()) {
+                                            pageVideoPipRequested = true
+                                            webPipRequested = true
+                                        } else {
+                                            rejectPageVideoPip()
+                                        }
+                                    }
+                                    "page_pip_exit" -> webPipExitRequested = true
+                                    "page_pip_diagnostic" -> {
+                                        val stage = message.optString("stage")
+                                        if (stage == "page_api_install_failed") {
+                                            android.util.Log.d("BrowserEnginePiP", stage)
+                                        }
+                                    }
+                                    "video_state" -> {
+                                        webVideoPlaying = message.optBoolean("playing")
+                                        val width = message.optLong("width")
+                                        val height = message.optLong("height")
+                                        webVideoAspect = if (width > 0 && height > 0) videoAspect(width, height) else null
+                                    }
                                     "pip_url" -> {
                                         val u = message.optString("url")
                                         if (u.isNotBlank()) webPipUrl = u to message.optLong("positionMs", 0L)
@@ -1809,6 +1935,9 @@ private class BrowserSession(
                         override fun onDisconnect(port: WebExtension.Port) {
                             if (videoPort !== port) return
                             videoPort = null
+                            webVideoPlaying = false
+                            webVideoAspect = null
+                            pageVideoPipRequested = false
                             webPipRequested = false
                         }
                     })
@@ -1833,12 +1962,18 @@ private class BrowserSession(
         }
     }
 
+    fun rejectPageVideoPip() {
+        videoPort?.postMessage(JSONObject().put("action", "page_pip_rejected"))
+    }
+
     fun updateWebPip(supported: Boolean, inPip: Boolean, clonedPip: Boolean = pipSession != null) {
         videoPort?.postMessage(
             JSONObject()
                 .put("supported", supported)
                 .put("inPip", inPip)
                 .put("clonedPip", clonedPip)
+                .put("clonedPipSupported", supported && PlatformPip.isSupported)
+                .put("pipActive", clonedPipVisible)
         )
     }
 
@@ -1873,7 +2008,7 @@ private class BrowserSession(
         webPipReturnTick++
     }
 
-    fun detachWebView(view: GeckoView) {
+    fun detachWebView(view: BrowserGeckoView) {
         if (attachedWebView === view) attachedWebView = null
     }
 
@@ -1928,7 +2063,7 @@ private class BrowserSession(
         if (media != null) mediaReload++
     }
 
-    fun onWebViewAttached(attachedSession: GeckoSession, view: GeckoView? = null) {
+    fun onWebViewAttached(attachedSession: GeckoSession, view: BrowserGeckoView? = null) {
         if (view != null) attachedWebView = view
         if (session !== attachedSession) return
         if (media == null) attachedSession.setActive(true)
@@ -2000,6 +2135,7 @@ private class BrowserSession(
             else -> return
         }
         coverPage()
+        automaticWebRedirect = null
         val previousLocation = geckoLocation
         ignoredPreviousLocation = previousLocation.takeIf { it != target }
         webLocationObserved = false
@@ -2054,7 +2190,7 @@ private class BrowserSession(
                                 ) {
                                     restoringGeckoHistory = false
                                     if (geckoLocation == target) {
-                                        pageFrameLocationSeen = true
+                                        notePageFrameLocation()
                                         revealPageAfterFrame()
                                     } else {
                                         pendingUrl = target
@@ -2099,6 +2235,9 @@ private class BrowserSession(
             return
         }
         if (url.isNotEmpty()) {
+            pageFrameGeneration++
+            awaitingPageFrame = false
+            restoringGeckoHistory = false
             stopWebPipForNavigation()
             failure = null
             security = null
@@ -2168,6 +2307,9 @@ private class BrowserSession(
         if (previous.isOpen) previous.close()
         fullscreen = false
         webPlaying = false
+        webVideoPlaying = false
+        webVideoAspect = null
+        webPipExitRequested = false
         webMediaSession = null
         webFeatures = MediaSession.Feature.NONE
         videoPort = null
@@ -2213,6 +2355,36 @@ private class BrowserSession(
 }
 
 private enum class Screen { Browser, Settings, Theme, HttpVersions, TlsCiphers, Cookies, Connection, Certificate, Downloads, History, Weather }
+
+@Composable
+private fun LegacyBuildWarning(onDismiss: () -> Unit, onDismissPermanently: () -> Unit) {
+    val context = LocalContext.current
+    BackHandler(onBack = onDismiss)
+    Surface(Modifier.fillMaxSize()) {
+        Column(
+            Modifier.fillMaxSize().systemBarsPadding().verticalScroll(rememberScrollState()).padding(28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Spacer(Modifier.height(24.dp))
+            UpdateEmblem(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.surfaceContainerHigh,
+                Modifier.size(96.dp))
+            Text("Use BrowserEngine Modern", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+            Text(
+                "BrowserEngine Legacy uses GeckoView Stable 143 and is intended for Android 5–7. " +
+                    "On Android 8 or later, we recommend BrowserEngine Modern for a newer browser engine.",
+                style = MaterialTheme.typography.bodyLarge, textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(12.dp))
+            Button(onClick = {
+                val releases = Uri.parse("https://github.com/x1colegal/BrowserEngine/releases")
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, releases)) }
+            }) { Text("View releases") }
+            TextButton(onClick = onDismiss) { Text("Ignore for now") }
+            TextButton(onClick = onDismissPermanently) { Text("Don't show again") }
+        }
+    }
+}
 
 @Composable
 private fun UpdateRequiredScreen() {
@@ -2635,17 +2807,39 @@ private fun BrowserContent(
     LaunchedEffect(browser, browser.videoPort, supportsPip, inPip, browser.pipSession, browser.pendingClonedPip) {
         browser.updateWebPip(supportsPip, inPip, browser.pipSession != null || browser.pendingClonedPip)
     }
+    LaunchedEffect(browser.webPipExitRequested) {
+        if (browser.webPipExitRequested) {
+            browser.webPipExitRequested = false
+            if (browser.pipSession != null || browser.pendingClonedPip) {
+                browser.exitClonedPip()
+            }
+        }
+    }
     LaunchedEffect(browser.webPipRequested) {
         if (browser.webPipRequested) {
             browser.webPipRequested = false
+            val fromPage = browser.pageVideoPipRequested
+            browser.pageVideoPipRequested = false
+            val aspect = browser.webVideoAspect ?: browser.fullscreenAspect
+            if (fromPage) {
+                if (!supportsPip || !PlatformPip.isSupported || browser.nativeHome || browser.media != null ||
+                    browser.pipSession != null || browser.pendingClonedPip
+                ) {
+                    browser.rejectPageVideoPip()
+                } else {
+                    browser.requestClonedPip { browser.rejectPageVideoPip() }
+                }
+                return@LaunchedEffect
+            }
+            if (!supportsPip || browser.nativeHome || browser.media != null) return@LaunchedEffect
             if (PlatformPip.isSupported) {
                 if (browser.pipSession != null) {
                     browser.exitClonedPip()
                 } else {
-                    browser.requestClonedPip { enterPip(browser.fullscreenAspect) }
+                    browser.requestClonedPip()
                 }
             } else {
-                enterPip(browser.fullscreenAspect)
+                enterPip(aspect)
             }
         }
     }
@@ -2657,12 +2851,13 @@ private fun BrowserContent(
         val sourceTab = activeClonedPipTab ?: return@LaunchedEffect
         if (PipSessionHost.session === cloned) return@LaunchedEffect
         PipSessionHost.session = cloned
-        PipSessionHost.aspect = sourceTab.fullscreenAspect
+        PipSessionHost.aspect = sourceTab.webVideoAspect ?: sourceTab.fullscreenAspect
         PipSessionHost.playing = sourceTab.webPlaying
         PipSessionHost.onAction = { playing ->
             sourceTab.sendWebPipAction(if (playing) "play" else "pause", playing)
             if (playing) sourceTab.webMediaSession?.play() else sourceTab.webMediaSession?.pause()
         }
+        PipSessionHost.onWebPipEntered = { sourceTab.confirmClonedPip(cloned) }
         PipSessionHost.onClosed = { pause ->
             if (pause) {
                 sourceTab.sendWebPipAction("pause", false)
@@ -2676,7 +2871,10 @@ private fun BrowserContent(
         val intent = Intent(pipContext, PipActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        runCatching { pipContext.startActivity(intent) }
+        runCatching { pipContext.startActivity(intent) }.onFailure {
+            sourceTab.rejectPageVideoPip()
+            sourceTab.exitClonedPip()
+        }
     }
     var nativeFullscreen by remember(browser, media) { mutableStateOf(false) }
     val immersiveVideo = (nativeFullscreen || webFullscreen) && !inPip
@@ -2956,7 +3154,7 @@ private fun BrowserContent(
                     AndroidView(
                         factory = { context ->
                             val attachedSession = browser.session
-                            GeckoView(context).apply {
+                            BrowserGeckoView(context).apply {
                                 setSession(attachedSession)
                                 doOnAttach { post { browser.onWebViewAttached(attachedSession, this) } }
                             }
@@ -2969,6 +3167,7 @@ private fun BrowserContent(
                         update = {
                             val showSource = screen == Screen.Browser && !browser.nativeHome &&
                                 browser.url.isNotEmpty() && browser.failure == null
+                            if (!showSource) it.resetContextPress()
                             it.visibility = if (showSource) View.VISIBLE else View.INVISIBLE
                         }
                     )
@@ -3256,7 +3455,7 @@ private fun BrowserContent(
                     ) {
                         Column(Modifier.verticalScroll(rememberScrollState())) {
                             matches.forEach { item ->
-                                val favicon = if (item.type == HistoryType.SITE) tabs.history.iconFor(item.host) else null
+                                val favicon = if (item.type == HistoryType.SITE) tabs.history.iconFor(item.url) else null
                                 ListItem(
                                     headlineContent = { Text(item.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                     supportingContent = { Text(item.url, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -3485,6 +3684,10 @@ private fun TabList(
                     val selected = tab === tabs.current
                     val isHome = tab.nativeHome && tab.media == null
                     val host = tab.displayUrl.toHttpUriOrNull()?.httpHost.orEmpty()
+                    val favicon = if (isHome || tab.media != null) null else tabs.history.iconFor(tab.displayUrl)
+                    if (!isHome && tab.media == null && host.isNotEmpty() && !tabs.incognito) {
+                        LaunchedEffect(tab.displayUrl) { tabs.history.ensureFavicon(tab.displayUrl, tabs.executor) }
+                    }
                     val title = tab.title.takeIf { tab.media == null }.orEmpty().ifBlank { host.ifBlank { "New tab" } }
                     val thumb = if (showThumbnails && !isHome && tab.media == null) tab.thumbnail else null
                     OutlinedCard(
@@ -3507,7 +3710,10 @@ private fun TabList(
                             Modifier.fillMaxWidth().padding(start = 10.dp, top = 2.dp, end = 2.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (showThumbnails) {
+                            if (favicon != null) {
+                                SiteFavicon(favicon, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                            } else if (showThumbnails || host.isNotEmpty()) {
                                 Icon(
                                     when {
                                         tab.media != null -> Icons.Default.PlayArrow
@@ -3554,16 +3760,20 @@ private fun TabList(
                                         verticalArrangement = Arrangement.spacedBy(4.dp),
                                         modifier = Modifier.padding(12.dp)
                                     ) {
-                                        Icon(
-                                            when {
-                                                tab.media != null -> Icons.Default.PlayArrow
-                                                isHome -> Icons.Default.Home
-                                                else -> Icons.Default.Language
-                                            },
-                                            contentDescription = null,
-                                            modifier = Modifier.size(28.dp),
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
+                                        if (favicon != null) {
+                                            SiteFavicon(favicon, null, Modifier.size(28.dp))
+                                        } else {
+                                            Icon(
+                                                when {
+                                                    tab.media != null -> Icons.Default.PlayArrow
+                                                    isHome -> Icons.Default.Home
+                                                    else -> Icons.Default.Language
+                                                },
+                                                contentDescription = null,
+                                                modifier = Modifier.size(28.dp),
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
                                         Text(
                                             if (isHome) "Home" else host.ifEmpty { "New tab" },
                                             maxLines = 1,
@@ -3811,19 +4021,13 @@ private fun CertificateName(name: android.net.http.SslCertificate.DName) {
         runCatching {
             val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
             val resolvedPlayUrl = resolveLocalPlaybackUri(context, target.playUrl)
-            val isLocal = resolvedPlayUrl.startsWith("content:", ignoreCase = true) ||
-                resolvedPlayUrl.startsWith("file:", ignoreCase = true)
-            val factory = if (isLocal) {
-                com.google.android.exoplayer2.upstream.DefaultDataSource.Factory(context)
-            } else {
-                DataSource.Factory {
-                    GeckoMediaDataSource(executor, BrowserNetwork.agent(desktop), target.referer) { response ->
-                        val cert = response.certificate
-                        if (cert != null) {
-                            val uri = response.uri
-                            mainHandler.post { onMediaCertificate(uri, cert) }
-                        }
-                    }
+            val factory = geckoPlaybackDataSource(
+                context, executor, BrowserNetwork.agent(desktop), target.referer
+            ) { response ->
+                val cert = response.certificate
+                if (cert != null) {
+                    val uri = response.uri
+                    mainHandler.post { onMediaCertificate(uri, cert) }
                 }
             }
             val loadControl = DefaultLoadControl.Builder()
@@ -4125,7 +4329,7 @@ private fun HistoryList(history: BrowserHistory, onOpen: (String) -> Unit) {
         }
         LazyColumn(Modifier.fillMaxSize()) {
             items(history.entries, key = { it.id }) { item ->
-                val favicon = if (item.type == HistoryType.SITE) history.iconFor(item.host) else null
+                val favicon = if (item.type == HistoryType.SITE) history.iconFor(item.url) else null
                 ListItem(
                     headlineContent = { Text(item.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     supportingContent = { Text(item.url, maxLines = 1, overflow = TextOverflow.Ellipsis) },

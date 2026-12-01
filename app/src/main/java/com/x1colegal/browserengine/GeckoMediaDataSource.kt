@@ -1,9 +1,12 @@
 package com.x1colegal.browserengine
 
+import android.content.Context
 import android.net.Uri
 import com.google.android.exoplayer2.C
 import com.google.android.exoplayer2.upstream.BaseDataSource
+import com.google.android.exoplayer2.upstream.DataSource
 import com.google.android.exoplayer2.upstream.DataSpec
+import com.google.android.exoplayer2.upstream.DefaultDataSource
 import org.mozilla.geckoview.GeckoWebExecutor
 import org.mozilla.geckoview.WebRequest
 import org.mozilla.geckoview.WebResponse
@@ -21,6 +24,17 @@ private val CONTENT_RANGE = Regex("""bytes (\d+)-(\d+)/(\d+|\*)""", RegexOption.
 
 internal class MediaRangeRequiredException :
     IOException("This media server must support HTTP byte ranges for large files")
+
+@Suppress("DEPRECATION")
+internal fun geckoPlaybackDataSource(
+    context: Context,
+    executor: GeckoWebExecutor,
+    userAgent: String,
+    referer: String?,
+    onResponse: ((WebResponse) -> Unit)? = null
+): DataSource.Factory = DefaultDataSource.Factory(context) {
+    GeckoMediaDataSource(executor, userAgent, referer, onResponse)
+}
 
 @Suppress("DEPRECATION")
 internal class GeckoMediaDataSource(

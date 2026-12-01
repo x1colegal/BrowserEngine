@@ -1,4 +1,5 @@
 browser.mainDocumentNetwork?.start();
+try { browser.clonedVideoPip?.start(); } catch (error) { console.error("Could not start the PiP selector", error); }
 
 const pageRequests = {urls: ["http://*/*", "https://*/*"], types: ["main_frame"]};
 const connections = new Map();
