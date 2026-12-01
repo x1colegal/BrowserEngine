@@ -2193,7 +2193,7 @@ private class BrowserSession(
             else -> return
         }
         val modeChanged = applyDesktopSettings(desktopModeFor(target))
-        coverPage()
+        if (forward == null && geckoLocation != null) replaceWebSession()
         automaticWebRedirect = null
         val previousLocation = geckoLocation
         ignoredPreviousLocation = previousLocation.takeIf { it != target }
@@ -2397,6 +2397,9 @@ private class BrowserSession(
         ignoredPreviousLocation = null
         if (pageLoading || pendingUrl != null) session.stop()
         applyDesktopSettings(false)
+        if (geckoLocation != null || url.isNotEmpty() || pageLoading || pendingUrl != null) {
+            replaceWebSession()
+        }
         nativeHome = useNativeFeed
         finishHomeLoading()
         media = null
@@ -3255,11 +3258,6 @@ private fun BrowserContent(
                             it.visibility = if (showSource) View.VISIBLE else View.INVISIBLE
                         }
                     )
-                    if (screen == Screen.Browser && !browser.nativeHome && browser.awaitingPageFrame &&
-                        browser.url.isNotEmpty() && browser.failure == null
-                    ) {
-                        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background))
-                    }
                 }
             }
             when {

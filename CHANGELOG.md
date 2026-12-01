@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.0
+
+- Remove the black page-frame cover overlay and replace the previous `GeckoSession` when returning to Home or starting a fresh navigation so stale frames never flash or cover loaded pages.
+- Keep bottom-pinned scrollable chat containers scrolled to the latest message when the soft keyboard resizes the viewport.
+
 ## 3.12
 
 - Fix the navigation page-frame cover getting stuck over loaded pages while preventing stale frames from flashing by adding guaranteed cover reveal timeouts, gating `onFirstComposite` reveals until loading finishes, and simplifying post-paint dismissal.

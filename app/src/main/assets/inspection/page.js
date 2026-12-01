@@ -68,10 +68,46 @@
     return editable ? el : null;
   }
 
+  const pinnedBottom = new WeakSet();
+  let lastViewportHeight = Math.min(window.innerHeight || Infinity, window.visualViewport?.height || Infinity);
+
+  function currentViewportHeight() {
+    return Math.min(window.innerHeight || Infinity, window.visualViewport?.height || Infinity);
+  }
+
+  function scrollableContainers() {
+    const out = [];
+    for (const el of document.querySelectorAll("*")) {
+      if (el.clientHeight <= 0 || el.scrollHeight <= el.clientHeight + 4) continue;
+      const oy = getComputedStyle(el).overflowY;
+      if (oy === "auto" || oy === "scroll") out.push(el);
+    }
+    return out;
+  }
+
+  function snapshotPinnedBottom() {
+    for (const el of scrollableContainers()) {
+      if (el.scrollHeight - el.clientHeight - el.scrollTop <= 48) {
+        pinnedBottom.add(el);
+      } else {
+        pinnedBottom.delete(el);
+      }
+    }
+  }
+
+  function restorePinnedBottom() {
+    for (const el of scrollableContainers()) {
+      if (pinnedBottom.has(el)) {
+        el.scrollTop = el.scrollHeight;
+      }
+    }
+  }
+
   function keepFocusedVisible() {
     const el = activeEditable();
     if (!el) return;
-    const vh = Math.min(window.innerHeight || Infinity, window.visualViewport?.height || Infinity);
+    restorePinnedBottom();
+    const vh = currentViewportHeight();
     if (!Number.isFinite(vh) || vh <= 0) return;
     const rect = el.getBoundingClientRect();
     if (rect.bottom > vh - 8 || rect.top < 0) {
@@ -86,10 +122,21 @@
     focusScrollTimer = setTimeout(keepFocusedVisible, 180);
   }
 
+  function onViewportResize() {
+    const vh = currentViewportHeight();
+    if (Number.isFinite(vh) && vh < lastViewportHeight - 2) {
+      restorePinnedBottom();
+    }
+    if (Number.isFinite(vh) && vh > 0) lastViewportHeight = vh;
+    scheduleKeepFocusedVisible();
+  }
+
+  document.addEventListener("pointerdown", snapshotPinnedBottom, true);
   document.addEventListener("focusin", () => {
+    snapshotPinnedBottom();
     setTimeout(scheduleKeepFocusedVisible, 80);
     setTimeout(keepFocusedVisible, 350);
   }, true);
-  window.addEventListener("resize", scheduleKeepFocusedVisible);
-  window.visualViewport?.addEventListener("resize", scheduleKeepFocusedVisible);
+  window.addEventListener("resize", onViewportResize);
+  window.visualViewport?.addEventListener("resize", onViewportResize);
 })();
