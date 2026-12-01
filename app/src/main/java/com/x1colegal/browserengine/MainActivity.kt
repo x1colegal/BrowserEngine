@@ -1197,6 +1197,10 @@ private class BrowserSession(
         pageFrameLocationSeen = false
         restoringGeckoHistory = false
         awaitingPageFrame = true
+        val generation = pageFrameGeneration
+        pageFrameHandler.postDelayed({
+            if (pageFrameGeneration == generation) awaitingPageFrame = false
+        }, 3_000L)
     }
 
     private fun notePageFrameLocation() {
@@ -1207,7 +1211,7 @@ private class BrowserSession(
         // A restored document can omit paint callbacks or deliver them before its location.
         pageFrameHandler.postDelayed({
             if (pageFrameGeneration == generation && pageFrameLocationSeen) awaitingPageFrame = false
-        }, 1_500L)
+        }, 2_000L)
     }
 
     private fun revealPageAfterFrame() {
@@ -1218,11 +1222,7 @@ private class BrowserSession(
             awaitingPageFrame = false
         } else {
             view.postOnAnimation {
-                if (pageFrameGeneration == generation) {
-                    view.postOnAnimation {
-                        if (pageFrameGeneration == generation) awaitingPageFrame = false
-                    }
-                }
+                if (pageFrameGeneration == generation) awaitingPageFrame = false
             }
         }
     }
@@ -1781,7 +1781,7 @@ private class BrowserSession(
 
         session.contentDelegate = object : GeckoSession.ContentDelegate {
             override fun onFirstComposite(session: GeckoSession) {
-                if (session === this@BrowserSession.session && !homeEntryActive && media == null) {
+                if (session === this@BrowserSession.session && !homeEntryActive && media == null && !pageLoading) {
                     revealPageAfterFrame()
                 }
             }

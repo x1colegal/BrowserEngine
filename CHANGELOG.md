@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.12
+
+- Fix the navigation page-frame cover getting stuck over loaded pages while preventing stale frames from flashing by adding guaranteed cover reveal timeouts, gating `onFirstComposite` reveals until loading finishes, and simplifying post-paint dismissal.
+
 ## 3.11
 
 - Wait for `mainDocumentNetwork.start()` and `webRequest` listeners in the built-in Connection Inspector before dispatching initial tab loads so Service Workers do not intercept the first tab and hide TLS/HTTP/IP details.
