@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.10
+
+- Dim and uncheck the Desktop site checkbox when the action is unavailable.
+
 ## 3.9
 
 - Add **Find in page** to the browser menu, with highlighted matches, a result count, and previous and next controls.

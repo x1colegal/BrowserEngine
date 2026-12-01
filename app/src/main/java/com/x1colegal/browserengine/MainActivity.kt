@@ -3149,11 +3149,18 @@ private fun BrowserContent(
                                             leadingIcon = { Icon(Icons.Default.Search, null) },
                                             onClick = { options = false; findInPage = true }
                                         )
+                                        val canUseDesktopSite = browser.displayUrl.toHttpUriOrNull() != null
                                         DropdownMenuItem(
                                             text = { Text("Desktop site") },
-                                            enabled = browser.displayUrl.toHttpUriOrNull() != null,
+                                            enabled = canUseDesktopSite,
                                             leadingIcon = { Icon(Icons.Default.Computer, null) },
-                                            trailingIcon = { Checkbox(browser.desktop, onCheckedChange = null) },
+                                            trailingIcon = {
+                                                Checkbox(
+                                                    checked = canUseDesktopSite && browser.desktop,
+                                                    onCheckedChange = null,
+                                                    enabled = canUseDesktopSite
+                                                )
+                                            },
                                             onClick = { options = false; browser.setDesktopMode(!browser.desktop) }
                                         )
                                         DropdownMenuItem(
