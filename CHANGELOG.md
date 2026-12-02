@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.8
+
+- Restore `WindowInsets.ime` padding on the address bar history suggestions overlay so it stays scrollable above the soft keyboard without resizing the underlying web page.
+
 ## 4.7
 
 - Keep the soft keyboard open when submitting chat messages (such as in Owncast) by preventing non-editable buttons from stealing focus on `mousedown` and debouncing transient blur-triggered `hideSoftInput` calls in `TextInputDelegate`.

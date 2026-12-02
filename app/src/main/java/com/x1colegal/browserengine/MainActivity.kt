@@ -3836,7 +3836,7 @@ private fun BrowserContent(
                 }
                 if (matches.isNotEmpty()) {
                     Surface(
-                        modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter).zIndex(10f),
+                        modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter).zIndex(10f).windowInsetsPadding(WindowInsets.ime),
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         tonalElevation = 6.dp,
                         shadowElevation = 6.dp
