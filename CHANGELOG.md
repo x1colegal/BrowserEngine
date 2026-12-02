@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.1
+
+- Fix Google Search pages being replaced in tab Back/Forward history by only treating actual HTTP redirects (`isRedirect`) as automatic redirects.
+- Add Chrome-style external app and Play Store handling (`intent://`, `market://`, `browser_fallback_url`, and specialized app links) with a **"Continue to &lt;App&gt;"** snackbar and a Settings toggle to open external apps directly.
+
 ## 4.0
 
 - Remove the black page-frame cover overlay and replace the previous `GeckoSession` when returning to Home or starting a fresh navigation so stale frames never flash or cover loaded pages.

@@ -644,6 +644,7 @@ private const val BROWSER_PREFERENCES = "browser"
 // Use a new key so settings from before the cache and service worker controls were split do not carry over.
 private const val DISABLE_HTTP_CACHE = "disable_http_cache"
 private const val BYPASS_DOCUMENT_SERVICE_WORKER = "bypass_document_service_worker"
+private const val OPEN_EXTERNAL_APPS_DIRECTLY = "open_external_apps_directly"
 private const val HTTP2_ENABLED = "http2_enabled"
 private const val HTTP3_ENABLED = "http3_enabled"
 private const val COOKIES_ALLOWED = "cookies_allowed"
@@ -774,6 +775,7 @@ private class BrowserTabs(
     selected: Int,
     activeExperiments: Set<String>
 ) {
+    private val appContext = context.applicationContext
     private val preferences = AppPrefs.get(context, BROWSER_PREFERENCES)
     private val runtime = BrowserRuntime.get(context)
     val executor = GeckoWebExecutor(runtime)
@@ -810,6 +812,12 @@ private class BrowserTabs(
     var bypassDocumentServiceWorker by mutableStateOf(preferences.getBoolean(BYPASS_DOCUMENT_SERVICE_WORKER, true))
         private set
     val documentWorkerChangePending get() = bypassDocumentServiceWorker != BrowserRuntime.bypassDocumentServiceWorker
+    var openExternalAppsDirectly by mutableStateOf(preferences.getBoolean(OPEN_EXTERNAL_APPS_DIRECTLY, false))
+        private set
+    fun updateOpenExternalAppsDirectly(value: Boolean) {
+        openExternalAppsDirectly = value
+        preferences.edit().putBoolean(OPEN_EXTERNAL_APPS_DIRECTLY, value).apply()
+    }
     val tabs = mutableStateListOf<BrowserSession>()
     var current by mutableStateOf<BrowserSession?>(null)
         private set
@@ -892,7 +900,7 @@ private class BrowserTabs(
         val home = !popup && (url.isEmpty() || url.substringBefore('#') == HOME_URL)
         val tabId = nextTabId++
         val tab = BrowserSession(
-            tabId, runtime, preferences, if (home) "" else url, popup, parentTabId, downloads, history, executor,
+            tabId, appContext, runtime, preferences, if (home) "" else url, popup, parentTabId, downloads, history, executor,
             incognito, filePicker, { customCertificateWarning }, ::showHome
         ) { destination ->
             newTab(url = destination, popup = true, parentTabId = tabId).session
@@ -1150,9 +1158,101 @@ private class BrowserGeckoView(context: Context) : GeckoView(context) {
 }
 
 internal data class ContextMenuTarget(val imageUrl: String? = null, val linkUrl: String? = null)
+internal data class ExternalAppTarget(
+    val appLabel: String,
+    val intent: Intent,
+    val fallbackUrl: String? = null
+)
+
+private sealed interface ExternalNavigationResult {
+    data class Prompt(val target: ExternalAppTarget) : ExternalNavigationResult
+    data class Fallback(val url: String) : ExternalNavigationResult
+    data object Deny : ExternalNavigationResult
+}
+
+private fun resolveExternalNavigation(
+    context: Context,
+    requestUri: String,
+    currentPageUrl: String,
+    triggerUri: String?,
+    hasUserGesture: Boolean,
+    bypassUrl: String?
+): ExternalNavigationResult? {
+    val parsed = runCatching { Uri.parse(requestUri) }.getOrNull() ?: return null
+    val scheme = parsed.scheme?.lowercase().orEmpty()
+    if (scheme in setOf("about", "blob", "data", "file", "javascript", "resource", "moz-extension")) return null
+    val pm = context.packageManager
+
+    fun queryViewActivities(intent: Intent): List<android.content.pm.ResolveInfo> {
+        val flags = if (Build.VERSION.SDK_INT >= 23) android.content.pm.PackageManager.MATCH_ALL
+        else android.content.pm.PackageManager.MATCH_DEFAULT_ONLY
+        return runCatching { pm.queryIntentActivities(intent, flags) }.getOrDefault(emptyList())
+    }
+
+    val genericBrowsers = queryViewActivities(
+        Intent(Intent.ACTION_VIEW, Uri.parse("https://www.example.com")).addCategory(Intent.CATEGORY_BROWSABLE)
+    ).mapNotNull { it.activityInfo?.packageName }.toSet()
+
+    fun specializedTarget(intent: Intent, fallbackUrl: String?): ExternalAppTarget? {
+        val match = queryViewActivities(intent).firstOrNull { info ->
+            val pkg = info.activityInfo?.packageName ?: return@firstOrNull false
+            pkg != context.packageName && pkg !in genericBrowsers
+        } ?: return null
+        val pkg = match.activityInfo.packageName
+        val cls = match.activityInfo.name
+        val label = runCatching { match.activityInfo.applicationInfo.loadLabel(pm).toString() }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: runCatching { match.loadLabel(pm).toString() }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: pkg
+        val launchIntent = Intent(intent).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            component = android.content.ComponentName(pkg, cls)
+        }
+        return ExternalAppTarget(label, launchIntent, fallbackUrl)
+    }
+
+    if (scheme == "intent") {
+        val parsedIntent = runCatching { Intent.parseUri(requestUri, Intent.URI_INTENT_SCHEME) }.getOrNull()
+            ?: return ExternalNavigationResult.Deny
+        parsedIntent.addCategory(Intent.CATEGORY_BROWSABLE)
+        parsedIntent.component = null
+        parsedIntent.selector = null
+        val fallbackUrl = parsedIntent.getStringExtra("browser_fallback_url")?.takeIf { it.toHttpUriOrNull() != null }
+        specializedTarget(parsedIntent, fallbackUrl)?.let { return ExternalNavigationResult.Prompt(it) }
+        if (fallbackUrl != null) return ExternalNavigationResult.Fallback(fallbackUrl)
+        val targetPackage = parsedIntent.`package`?.takeIf { it.isNotBlank() }
+        if (targetPackage != null) {
+            val marketIntent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$targetPackage"))
+                .addCategory(Intent.CATEGORY_BROWSABLE)
+            val storeFallback = "https://play.google.com/store/apps/details?id=$targetPackage"
+            specializedTarget(marketIntent, storeFallback)?.let { return ExternalNavigationResult.Prompt(it) }
+            return ExternalNavigationResult.Fallback(storeFallback)
+        }
+        return ExternalNavigationResult.Deny
+    }
+
+    if (scheme != "http" && scheme != "https") {
+        val viewIntent = Intent(Intent.ACTION_VIEW, parsed).addCategory(Intent.CATEGORY_BROWSABLE)
+        specializedTarget(viewIntent, fallbackUrl = null)?.let { return ExternalNavigationResult.Prompt(it) }
+        return ExternalNavigationResult.Deny
+    }
+
+    if (requestUri == bypassUrl) return null
+    val host = parsed.httpHost?.normalizedHost().orEmpty()
+    val isPlayStore = host == "play.google.com" && parsed.path.orEmpty().startsWith("/store/")
+    if (!hasUserGesture && !isPlayStore) return null
+    val currentHost = currentPageUrl.toHttpUriOrNull()?.httpHost?.normalizedHost().orEmpty()
+    val triggerHost = triggerUri?.toHttpUriOrNull()?.httpHost?.normalizedHost().orEmpty()
+    if (!isPlayStore && currentHost.isNotEmpty() && currentHost == host && (triggerHost.isEmpty() || triggerHost == host)) {
+        return null
+    }
+    val viewIntent = Intent(Intent.ACTION_VIEW, parsed).addCategory(Intent.CATEGORY_BROWSABLE)
+    return specializedTarget(viewIntent, fallbackUrl = requestUri)?.let { ExternalNavigationResult.Prompt(it) }
+}
 
 private class BrowserSession(
     val id: Long,
+    private val appContext: Context,
     private val runtime: GeckoRuntime,
     private val preferences: SharedPreferences,
     restore: String,
@@ -1184,6 +1284,7 @@ private class BrowserSession(
     private var replaceNextWebLocation = false
     private var ignoredPreviousLocation: String? = null
     private var automaticWebRedirect: String? = null
+    private var redirectChainFromUserGesture = false
     private var webLocationObserved = false
     var awaitingPageFrame by mutableStateOf(false)
         private set
@@ -1339,6 +1440,8 @@ private class BrowserSession(
     val closeOnBack: Boolean = popup || openedFromTabId != null
     var mediaChoice by mutableStateOf<MediaTarget?>(null)
     var downloadChoice by mutableStateOf<ContextMenuTarget?>(null)
+    var externalAppChoice by mutableStateOf<ExternalAppTarget?>(null)
+    private var bypassExternalAppUrl: String? = null
     var fullscreen by mutableStateOf(false)
         private set
     var webPlaying by mutableStateOf(false)
@@ -1572,6 +1675,7 @@ private class BrowserSession(
                 } else {
                     recordWebDestination(url)
                 }
+                redirectChainFromUserGesture = false
                 if (desktopPreference(previousLocation.orEmpty()) != desktopPreference(url)) {
                     applyDesktopSettings(desktopModeFor(url))
                 }
@@ -1593,6 +1697,46 @@ private class BrowserSession(
                     return GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.DENY)
                 }
                 if (homeEntryActive) return GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.DENY)
+                if (request.uri == bypassExternalAppUrl) {
+                    bypassExternalAppUrl = null
+                } else {
+                    when (val external = resolveExternalNavigation(
+                        appContext, request.uri, url, request.triggerUri, request.hasUserGesture, bypassExternalAppUrl
+                    )) {
+                        is ExternalNavigationResult.Prompt -> {
+                            val target = external.target
+                            if (preferences.getBoolean(OPEN_EXTERNAL_APPS_DIRECTLY, false)) {
+                                val launched = runCatching { appContext.startActivity(target.intent) }.isSuccess
+                                if (launched) {
+                                    return GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.DENY)
+                                }
+                                if (target.fallbackUrl != null && request.uri.toHttpUriOrNull() == null) {
+                                    bypassExternalAppUrl = target.fallbackUrl
+                                    session.loadUri(target.fallbackUrl)
+                                    return GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.DENY)
+                                }
+                            } else {
+                                externalAppChoice = target
+                                if (request.uri.toHttpUriOrNull() == null) {
+                                    if (target.fallbackUrl != null) {
+                                        bypassExternalAppUrl = target.fallbackUrl
+                                        session.loadUri(target.fallbackUrl)
+                                    }
+                                    return GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.DENY)
+                                }
+                            }
+                        }
+                        is ExternalNavigationResult.Fallback -> {
+                            bypassExternalAppUrl = external.url
+                            session.loadUri(external.url)
+                            return GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.DENY)
+                        }
+                        ExternalNavigationResult.Deny -> {
+                            return GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.DENY)
+                        }
+                        null -> Unit
+                    }
+                }
                 if (request.target == GeckoSession.NavigationDelegate.TARGET_WINDOW_NEW) {
                     allowNewSession = request.hasUserGesture && !request.isRedirect
                     if (!allowNewSession) {
@@ -1602,12 +1746,14 @@ private class BrowserSession(
                     allowNewSession = false
                     val source = geckoLocation
                     val currentPage = navigationHistory.current as? TabDestination.Page
-                    automaticWebRedirect = request.uri.takeIf { target ->
-                        !request.hasUserGesture && target.toHttpUriOrNull() != null &&
-                            (request.isRedirect && automaticWebRedirect != null ||
-                                source != null && source != target &&
-                                (request.triggerUri?.sameOriginAs(source) == true ||
-                                    request.isRedirect && currentPage?.url == source))
+                    if (!request.isRedirect) {
+                        redirectChainFromUserGesture = request.hasUserGesture
+                        automaticWebRedirect = null
+                    } else {
+                        automaticWebRedirect = request.uri.takeIf { target ->
+                            !redirectChainFromUserGesture && !request.hasUserGesture && target.toHttpUriOrNull() != null &&
+                                (automaticWebRedirect != null || source != null && source != target && currentPage?.url == source)
+                        }
                     }
                     if (!request.isRedirect) pendingNavigationUrls.clear()
                     pendingNavigationUrls.add(request.uri)
@@ -2184,6 +2330,11 @@ private class BrowserSession(
         navigationHistory = navigationHistory.visitFromStartPage(TabDestination.Home, entry)
         traceConnection("history action=open back=$hasBackEntry forward=$hasForwardEntry")
         presentWeb(entry, forward = null)
+    }
+
+    fun launchExternalFallback(url: String) {
+        bypassExternalAppUrl = url
+        session.loadUri(url)
     }
 
     private fun presentWeb(entry: TabDestination, forward: Boolean?) {
@@ -3386,6 +3537,13 @@ private fun BrowserContent(
                         },
                         trailingContent = { Switch(tabs.bypassDocumentServiceWorker, tabs::updateDocumentWorkerBypass) }
                     )
+                    ListItem(
+                        headlineContent = { Text("Open links in external apps directly") },
+                        supportingContent = {
+                            Text("Skip the \"Continue to app\" snackbar when a link can open an installed app.")
+                        },
+                        trailingContent = { Switch(tabs.openExternalAppsDirectly, tabs::updateOpenExternalAppsDirectly) }
+                    )
                     var videoDecoderMode by remember { mutableStateOf(PlaybackPreferences.videoDecoderMode) }
                     var audioDecoderMode by remember { mutableStateOf(PlaybackPreferences.audioDecoderMode) }
                     DecoderChoiceSection("Video decoder", DecoderMode.entries, videoDecoderMode, { it.label }) {
@@ -3562,6 +3720,47 @@ private fun BrowserContent(
                         }
                     }
                 }
+            }
+        }
+    }
+    if (!inPip && screen == Screen.Browser) browser.externalAppChoice?.let { target ->
+        val context = LocalContext.current
+        LaunchedEffect(target) {
+            kotlinx.coroutines.delay(6_000L)
+            if (browser.externalAppChoice === target) browser.externalAppChoice = null
+        }
+        val snackbarTextColor = MaterialTheme.colorScheme.inverseOnSurface
+        val snackbarActionColor = if (tabs.dark) Color(0xFF394EB3) else Color(0xFFBFC7FF)
+        Box(
+            Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
+                .padding(16.dp),
+            contentAlignment = Alignment.BottomCenter
+        ) {
+            Snackbar(
+                containerColor = MaterialTheme.colorScheme.inverseSurface,
+                contentColor = snackbarTextColor,
+                actionContentColor = snackbarActionColor,
+                dismissActionContentColor = snackbarTextColor,
+                action = {
+                    TextButton(
+                        onClick = {
+                            browser.externalAppChoice = null
+                            runCatching { context.startActivity(target.intent) }.onFailure {
+                                target.fallbackUrl?.let(browser::launchExternalFallback)
+                            }
+                        },
+                        colors = ButtonDefaults.textButtonColors(contentColor = snackbarActionColor)
+                    ) { Text("Continue") }
+                },
+                dismissAction = {
+                    IconButton(onClick = { browser.externalAppChoice = null }) {
+                        Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = snackbarTextColor)
+                    }
+                }
+            ) {
+                Text("Continue to ${target.appLabel}", color = snackbarTextColor)
             }
         }
     }
