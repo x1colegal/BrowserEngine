@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.4
+
+- Persist active API backoff deadlines across app closes and force-stops so reopening BrowserEngine resumes the remaining countdown instead of triggering `471` 1-second retries.
+
 ## 4.3
 
 - Add animated horizontal swipe-to-dismiss for all snackbars via `SwipeToDismissBox` and remove the `X` dismiss button.

@@ -48,6 +48,26 @@ private fun apiExecutor(context: Context): GeckoWebExecutor {
     return runtimeTask.get(12, TimeUnit.SECONDS)
 }
 
+private fun waitUntilBackoffExpires(
+    backoffPrefs: android.content.SharedPreferences,
+    path: String,
+    untilMs: Long,
+    onBackoff: ((Int) -> Unit)?
+) {
+    try {
+        while (true) {
+            val remainingMs = untilMs - System.currentTimeMillis()
+            if (remainingMs <= 0L) break
+            val remainingSec = ((remainingMs + 999L) / 1000L).toInt().coerceAtLeast(1)
+            onBackoff?.invoke(remainingSec)
+            Thread.sleep(minOf(remainingMs, 1000L))
+        }
+        backoffPrefs.edit().remove(path).commit()
+    } finally {
+        onBackoff?.invoke(0)
+    }
+}
+
 private fun apiRequest(
     context: Context,
     executor: GeckoWebExecutor,
@@ -56,9 +76,18 @@ private fun apiRequest(
     headers: Map<String, String> = emptyMap(),
     onBackoff: ((Int) -> Unit)? = null
 ): JSONObject {
+    val backoffPrefs = AppPrefs.get(context.applicationContext, "api_backoff")
     var backoffRounds = 0
     var violationRetries = 0
     while (true) {
+        val now = System.currentTimeMillis()
+        val savedUntil = backoffPrefs.getLong(path, 0L)
+        if (savedUntil > now) {
+            val cappedUntil = minOf(savedUntil, now + 60_000L)
+            waitUntilBackoffExpires(backoffPrefs, path, cappedUntil, onBackoff)
+        } else if (savedUntil > 0L) {
+            backoffPrefs.edit().remove(path).apply()
+        }
         val request = WebRequest.Builder(API_BASE + path)
             .header("Accept", "application/json; charset=windows-1252")
             .header("User-Agent", BrowserNetwork.agent(false))
@@ -108,16 +137,12 @@ private fun apiRequest(
         val backoff = json.optInt("backoff", 0)
         if (backoff > 0 && backoffRounds < 4) {
             backoffRounds++
-            try {
-                for (remaining in backoff downTo 1) {
-                    onBackoff?.invoke(remaining)
-                    Thread.sleep(1000L)
-                }
-            } finally {
-                onBackoff?.invoke(0)
-            }
+            val untilMs = System.currentTimeMillis() + minOf(backoff * 1000L, 60_000L)
+            backoffPrefs.edit().putLong(path, untilMs).commit()
+            waitUntilBackoffExpires(backoffPrefs, path, untilMs, onBackoff)
             continue
         }
+        backoffPrefs.edit().remove(path).apply()
         return json
     }
 }
