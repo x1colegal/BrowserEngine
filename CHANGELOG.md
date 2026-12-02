@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.3
+
+- Add animated horizontal swipe-to-dismiss for all snackbars via `SwipeToDismissBox` and remove the `X` dismiss button.
+
 ## 4.2
 
 - Display the **"Continue to &lt;App&gt;"** snackbar through the top `SnackbarHost` so it matches Password Manager and Downloads snackbar placement and styling.

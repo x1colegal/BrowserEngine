@@ -3139,7 +3139,6 @@ private fun BrowserContent(
         val res = snackbarHostState.showSnackbar(
             message = if (pending.isUpdate) "Update password for $label?" else "Save password for $label?",
             actionLabel = if (pending.isUpdate) "Update" else "Save",
-            withDismissAction = true,
             duration = SnackbarDuration.Long
         )
         if (res == SnackbarResult.ActionPerformed) {
@@ -3153,7 +3152,6 @@ private fun BrowserContent(
         val res = snackbarHostState.showSnackbar(
             message = "Continue to ${target.appLabel}",
             actionLabel = "Continue",
-            withDismissAction = true,
             duration = SnackbarDuration.Long
         )
         if (res == SnackbarResult.ActionPerformed) {
@@ -3689,10 +3687,30 @@ private fun BrowserContent(
                     ) {
                         LinearProgressIndicator(progress = { browser.progress / 100f }, modifier = Modifier.fillMaxWidth())
                     }
+                    @OptIn(ExperimentalMaterial3Api::class)
                     SnackbarHost(
                         hostState = snackbarHostState,
                         modifier = Modifier.align(Alignment.TopCenter)
-                    )
+                    ) { data ->
+                        key(data) {
+                            val dismissState = rememberSwipeToDismissBoxState(
+                                confirmValueChange = { value ->
+                                    if (value != SwipeToDismissBoxValue.Settled) {
+                                        data.dismiss()
+                                        true
+                                    } else false
+                                }
+                            )
+                            SwipeToDismissBox(
+                                state = dismissState,
+                                backgroundContent = {},
+                                enableDismissFromStartToEnd = true,
+                                enableDismissFromEndToStart = true
+                            ) {
+                                Snackbar(snackbarData = data)
+                            }
+                        }
+                    }
                 }
             }
             val typed = address.text.toString().trim()
