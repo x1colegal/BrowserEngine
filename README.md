@@ -2,7 +2,7 @@
 
 BrowserEngine is an Android browser with a bundled GeckoView engine and a Jetpack Compose Material Design interface, built with Codex and Antigravity.
 
-- **`modern` flavor (Android 8.0+ / API 26+)**: uses the latest **GeckoView Nightly** (`org.mozilla.geckoview:geckoview-nightly:+`, currently `163`) resolved at build time.
+- **`modern` flavor (Android 8.0+ / API 26+)**: uses the latest **GeckoView Nightly** (`org.mozilla.geckoview:geckoview-nightly:+`) resolved at build time.
 - **`legacy` flavor (Android 5.0–7.1 / API 21–25)**: uses **GeckoView Stable 143** (`org.mozilla.geckoview:geckoview:143.0.20251003115653`), the final GeckoView line supporting Android 5–7.
 
 ## Browsing
