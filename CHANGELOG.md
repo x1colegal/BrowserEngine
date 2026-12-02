@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.6
+
+- Speed up and stabilize the text-selection floating toolbar (`Copy`, `Select All`, and external text actions) by configuring `BasicSelectionActionDelegate` with `invalidate()` on `onShowActionRequest` and tuning `ui.click_hold_context_menus.delay`.
+
 ## 4.5
 
 - Prevent false `orientation: landscape` rotate overlays (such as on Famelack) when the soft keyboard shrinks the viewport while the device is physically in portrait, without breaking keyboard chat resizing.

@@ -3409,6 +3409,21 @@ private fun BrowserContent(
                         factory = { context ->
                             val attachedSession = browser.session
                             BrowserGeckoView(context).apply {
+                                val hostActivity = generateSequence(context) {
+                                    (it as? android.content.ContextWrapper)?.baseContext
+                                }.filterIsInstance<android.app.Activity>().firstOrNull()
+                                if (hostActivity != null) {
+                                    attachedSession.selectionActionDelegate = object :
+                                        org.mozilla.geckoview.BasicSelectionActionDelegate(hostActivity, true) {
+                                        override fun onShowActionRequest(
+                                            session: GeckoSession,
+                                            selection: GeckoSession.SelectionActionDelegate.Selection
+                                        ) {
+                                            super.onShowActionRequest(session, selection)
+                                            mActionMode?.invalidate()
+                                        }
+                                    }
+                                }
                                 setSession(attachedSession)
                                 doOnAttach { post { browser.onWebViewAttached(attachedSession, this) } }
                             }
