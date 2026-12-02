@@ -10,6 +10,7 @@ BrowserEngine is an Android browser with a bundled GeckoView engine and a Jetpac
 - Open and manage multiple tabs, save **Desktop site** preferences per host and port, use **Find in page** with match highlighting and navigation, and choose an OLED black or white theme.
 - Browse the native home screen with Google search, reorderable shortcuts, a full-screen weather view (10-day forecast, sunrise/sunset, U.S. AQI, humidity and pressure), and dynamic news/Wikipedia/Games/Today in History sections.
 - View browsing and search history with site favicons, address-bar suggestions, single/multiple file uploads, Android **Open with** (`ACTION_VIEW`) for links/local HTML/media, and a **Default browser** setting.
+- Open supported external app and store links (`intent://`, `market://`, `browser_fallback_url`, and specialized app links) with a **"Continue to &lt;App&gt;"** snackbar, or skip the prompt with **Open links in external apps directly** in Settings.
 - Use **Incognito Mode** (private GeckoView sessions with no history or persistent browsing data saved).
 - Download files to the device’s public `Downloads` folder (with runtime storage permission on Android 5–9, automatic duplicate-name numbering on Android 10+), cancel active downloads, and track speed/ETA, rename, or delete downloaded files.
 - Manage first-party and third-party cookies independently, clear cookies, disable the HTTP cache (`Disable website cache`), and enable **Disable Service Workers only on Main Document** so top-level pages load from the network for live connection details.
