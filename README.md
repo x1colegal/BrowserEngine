@@ -10,8 +10,8 @@ BrowserEngine is an Android browser with a bundled GeckoView engine and a Jetpac
 - Open and manage multiple tabs, save **Desktop site** preferences per host and port, use **Find in page** with match highlighting and navigation, and choose an OLED black or white theme.
 - Browse the native home screen with Google search, reorderable shortcuts, a full-screen weather view (10-day forecast, sunrise/sunset, U.S. AQI, humidity and pressure), and dynamic news/Wikipedia/Games/Today in History sections.
 - View browsing and search history with site favicons, address-bar suggestions, single/multiple file uploads, Android **Open with** (`ACTION_VIEW`) for links/local HTML/media, and a **Default browser** setting.
-- Use experimental **Incognito Mode** (private GeckoView sessions with no history or persistent browsing data saved).
-- Download files to the device’s public `Downloads` folder (with runtime storage permission on Android 5–9, automatic duplicate-name numbering on Android 10+), cancel active downloads, and track speed/ETA, rename, or delete files when the enhanced downloads experiment is active.
+- Use **Incognito Mode** (private GeckoView sessions with no history or persistent browsing data saved).
+- Download files to the device’s public `Downloads` folder (with runtime storage permission on Android 5–9, automatic duplicate-name numbering on Android 10+), cancel active downloads, and track speed/ETA, rename, or delete downloaded files.
 - Manage first-party and third-party cookies independently, clear cookies, disable the HTTP cache (`Disable website cache`), and enable **Disable Service Workers only on Main Document** so top-level pages load from the network for live connection details.
 - Keep bottom-pinned scrollable web chats scrolled to the latest message when the soft keyboard opens.
 
@@ -21,7 +21,7 @@ BrowserEngine is an Android browser with a bundled GeckoView engine and a Jetpac
 - Automatically invalidate GeckoView network state when the active network, DNS/LinkProperties, or VPN changes.
 - Inspect the HTTP and TLS versions, cipher suite, key exchange group and remote IP when GeckoView reports them, including across redirects and SPA navigations.
 - Use TLS 1.3 with hybrid X25519MLKEM768 key exchange on compatible servers, including over QUIC. The cipher selection in Settings applies to TLS over TCP and automatically caps to TLS 1.2 if all TLS 1.3 suites are disabled.
-- View certificate subject, issuer, validity and alternative names when the certificate details experiment is active. BrowserEngine can show details for certificates rejected by GeckoView and supports temporary certificate exceptions where the engine permits them.
+- View certificate subject, issuer, validity and alternative names. BrowserEngine can show details for certificates rejected by GeckoView and supports temporary certificate exceptions where the engine permits them.
 
 ## Media
 
