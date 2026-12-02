@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.5
+
+- Prevent false `orientation: landscape` rotate overlays (such as on Famelack) when the soft keyboard shrinks the viewport while the device is physically in portrait, without breaking keyboard chat resizing.
+
 ## 4.4
 
 - Persist active API backoff deadlines across app closes and force-stops so reopening BrowserEngine resumes the remaining countdown instead of triggering `471` 1-second retries.
