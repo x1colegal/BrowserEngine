@@ -68,132 +68,72 @@
     return editable ? el : null;
   }
 
-  const pinnedBottom = new WeakSet();
-  let lastViewportHeight = Math.min(window.innerHeight || Infinity, window.visualViewport?.height || Infinity);
-
-  function currentViewportHeight() {
-    return Math.min(window.innerHeight || Infinity, window.visualViewport?.height || Infinity);
-  }
-
-  function scrollableContainers() {
-    const out = [];
-    for (const el of document.querySelectorAll("*")) {
-      if (el.clientHeight <= 0 || el.scrollHeight <= el.clientHeight + 4) continue;
-      const oy = getComputedStyle(el).overflowY;
-      if (oy === "auto" || oy === "scroll") out.push(el);
-    }
-    return out;
-  }
-
-  function snapshotPinnedBottom() {
-    for (const el of scrollableContainers()) {
-      if (el.scrollHeight - el.clientHeight - el.scrollTop <= 48) {
-        pinnedBottom.add(el);
-      } else {
-        pinnedBottom.delete(el);
-      }
-    }
-  }
-
-  function restorePinnedBottom() {
-    for (const el of scrollableContainers()) {
-      if (pinnedBottom.has(el)) {
-        el.scrollTop = el.scrollHeight;
-      }
-    }
-  }
+  let lastSentActive = null;
+  let lastSentRatio = -1;
+  let focusOutTimer = 0;
 
   function keepFocusedVisible() {
     const el = activeEditable();
     if (!el) return;
-    restorePinnedBottom();
-    const vh = currentViewportHeight();
-    if (!Number.isFinite(vh) || vh <= 0) return;
+    const vh = window.innerHeight || document.documentElement?.clientHeight || 0;
+    if (vh <= 0) return;
     const rect = el.getBoundingClientRect();
     if (rect.bottom > vh - 8 || rect.top < 0) {
-      try { el.scrollIntoView({ block: "center", inline: "nearest" }); } catch (_) {}
+      try { el.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (_) {}
     }
   }
 
-  let focusScrollTimer = 0;
-  function scheduleKeepFocusedVisible() {
-    keepFocusedVisible();
-    clearTimeout(focusScrollTimer);
-    focusScrollTimer = setTimeout(keepFocusedVisible, 180);
-  }
-
-  function isKeyboardPortrait() {
-    const portraitScreen = screen.orientation?.type
-      ? screen.orientation.type.startsWith("portrait")
-      : screen.height > screen.width;
-    return portraitScreen && window.innerWidth > window.innerHeight && activeEditable() !== null;
-  }
-
-  let imePortraitStyle = null;
-  function syncKeyboardPortraitState() {
-    const active = isKeyboardPortrait();
-    const root = document.documentElement;
-    if (!root) return;
-    if (active) {
-      root.setAttribute("data-browserengine-ime-portrait", "1");
-      if (!imePortraitStyle) {
-        imePortraitStyle = document.createElement("style");
-        imePortraitStyle.textContent =
-          'html[data-browserengine-ime-portrait="1"] .rotate-overlay{display:none!important}' +
-          'html[data-browserengine-ime-portrait="1"] #app-content{visibility:visible!important;content-visibility:visible!important}';
-        (document.head || root).appendChild(imePortraitStyle);
+  function reportFocusedRect() {
+    if (window !== window.top) return;
+    const el = activeEditable();
+    if (!el) {
+      if (lastSentActive !== false) {
+        lastSentActive = false;
+        lastSentRatio = -1;
+        browser.runtime.sendNativeMessage("connection", { event: "focused_rect", active: false }).catch(() => {});
       }
-    } else {
-      root.removeAttribute("data-browserengine-ime-portrait");
+      return;
     }
+    const vh = window.innerHeight || document.documentElement?.clientHeight || 0;
+    if (vh <= 0) return;
+    const rect = el.getBoundingClientRect();
+    const bottomRatio = Math.max(0, Math.min(1, rect.bottom / vh));
+    if (lastSentActive === true && Math.abs(bottomRatio - lastSentRatio) < 0.005) return;
+    lastSentActive = true;
+    lastSentRatio = bottomRatio;
+    browser.runtime.sendNativeMessage("connection", {
+      event: "focused_rect",
+      active: true,
+      bottomRatio
+    }).catch(() => {});
   }
 
-  if (typeof window.matchMedia === "function") {
-    const nativeMatchMedia = window.matchMedia.bind(window);
-    window.matchMedia = query => {
-      const mql = nativeMatchMedia(query);
-      if (typeof query !== "string") return mql;
-      const normalized = query.replace(/\s+/g, "").toLowerCase();
-      const isLandscapeQuery = normalized === "(orientation:landscape)";
-      const isPortraitQuery = normalized === "(orientation:portrait)";
-      if (!isLandscapeQuery && !isPortraitQuery) return mql;
-      return new Proxy(mql, {
-        get(target, prop) {
-          if (prop === "matches") {
-            if (isKeyboardPortrait()) return isPortraitQuery;
-            return target.matches;
-          }
-          const val = Reflect.get(target, prop, target);
-          return typeof val === "function" ? val.bind(target) : val;
-        }
-      });
-    };
-  }
-
-  function onViewportResize() {
-    syncKeyboardPortraitState();
-    const vh = currentViewportHeight();
-    if (Number.isFinite(vh) && vh < lastViewportHeight - 2) {
-      restorePinnedBottom();
+  document.addEventListener("mousedown", e => {
+    const editable = activeEditable();
+    if (!editable) return;
+    const target = e.target && e.target.nodeType === 1 ? e.target : e.target?.parentElement;
+    const btn = target?.closest?.('button, [role="button"], input[type="submit"], input[type="button"]');
+    if (btn && !editable.contains(btn)) {
+      e.preventDefault();
     }
-    if (Number.isFinite(vh) && vh > 0) lastViewportHeight = vh;
-    scheduleKeepFocusedVisible();
-  }
-
-  document.addEventListener("pointerdown", snapshotPinnedBottom, true);
-  document.addEventListener("focusin", () => {
-    snapshotPinnedBottom();
-    syncKeyboardPortraitState();
-    setTimeout(() => {
-      syncKeyboardPortraitState();
-      scheduleKeepFocusedVisible();
-    }, 80);
-    setTimeout(() => {
-      syncKeyboardPortraitState();
-      keepFocusedVisible();
-    }, 350);
   }, true);
-  document.addEventListener("focusout", () => setTimeout(syncKeyboardPortraitState, 120), true);
-  window.addEventListener("resize", onViewportResize);
-  window.visualViewport?.addEventListener("resize", onViewportResize);
+
+  document.addEventListener("focusin", () => {
+    clearTimeout(focusOutTimer);
+    keepFocusedVisible();
+    reportFocusedRect();
+    setTimeout(() => {
+      keepFocusedVisible();
+      reportFocusedRect();
+    }, 80);
+  }, true);
+  document.addEventListener("input", () => {
+    reportFocusedRect();
+  }, true);
+  document.addEventListener("focusout", () => {
+    clearTimeout(focusOutTimer);
+    focusOutTimer = setTimeout(() => {
+      if (!activeEditable()) reportFocusedRect();
+    }, 150);
+  }, true);
 })();

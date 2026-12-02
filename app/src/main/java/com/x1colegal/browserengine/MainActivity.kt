@@ -11,12 +11,17 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Rational
 import android.graphics.Bitmap
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.inputmethod.CursorAnchorInfo
+import android.view.inputmethod.ExtractedText
+import android.view.inputmethod.ExtractedTextRequest
 import android.widget.ImageButton
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -78,16 +83,19 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.contentDescription
@@ -1487,6 +1495,8 @@ private class BrowserSession(
 
     var nativeHome by mutableStateOf(false)
         private set
+    var focusedInputBottomRatio by mutableStateOf<Float?>(null)
+        private set
     private var inspector: WebExtension? = null
     var homeLoading by mutableStateOf(false)
         private set
@@ -1846,6 +1856,7 @@ private class BrowserSession(
                     fullscreen = false
                     webPipRequested = false
                     webPlaying = false
+                    focusedInputBottomRatio = null
                     webVideoPlaying = false
                     webVideoAspect = null
                     webMediaSession = null
@@ -2013,6 +2024,15 @@ private class BrowserSession(
                                 "viewport=${message.optString("viewport")} protocol=${message.optString("nextHopProtocol")} " +
                                 "serviceWorker=${message.optBoolean("serviceWorker")} workerStart=${message.optDouble("workerStart", 0.0)}"
                         )
+                    } else if (message.optString("event") == "focused_rect") {
+                        focusedInputBottomRatio = if (message.optBoolean("active", false)) {
+                            message.optDouble("bottomRatio", Double.NaN)
+                                .takeIf { !it.isNaN() }
+                                ?.toFloat()
+                                ?.coerceIn(0f, 1f)
+                        } else {
+                            null
+                        }
                     } else {
                         traceConnection(
                             "${message.optString("event").ifBlank { "report" }} " +
@@ -2518,6 +2538,7 @@ private class BrowserSession(
         })
         if (previous.isOpen) previous.close()
         fullscreen = false
+        focusedInputBottomRatio = null
         webPlaying = false
         webVideoPlaying = false
         webVideoAspect = null
@@ -2552,6 +2573,7 @@ private class BrowserSession(
             replaceWebSession()
         }
         nativeHome = useNativeFeed
+        focusedInputBottomRatio = null
         finishHomeLoading()
         media = null
         pendingUrl = null
@@ -3000,7 +3022,11 @@ private fun BrowserContent(
     val focus = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val initialContentFocus = remember { FocusRequester() }
-    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val density = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    val navBottomPx = WindowInsets.navigationBars.getBottom(density)
+    val imeNetBottomPx = (imeBottomPx - navBottomPx).coerceAtLeast(0)
+    val imeVisible = imeBottomPx > 0
     var wasImeVisible by remember { mutableStateOf(false) }
     LaunchedEffect(imeVisible) {
         if (wasImeVisible && !imeVisible && addressFocused) {
@@ -3374,10 +3400,25 @@ private fun BrowserContent(
         val isSettingsScreen = screen in setOf(
             Screen.Settings, Screen.Theme, Screen.HttpVersions, Screen.TlsCiphers, Screen.Cookies
         )
+        val resizeForIme = screen != Screen.Browser || browser.nativeHome || media != null
+        var geckoHeightPx by remember { mutableStateOf(0) }
+        val focusedBottomRatio = browser.focusedInputBottomRatio
+        val panY = if (!resizeForIme && imeNetBottomPx > 0 && geckoHeightPx > 0 && focusedBottomRatio != null) {
+            val focusedBottomPx = focusedBottomRatio * geckoHeightPx
+            val visibleBottomPx = (geckoHeightPx - imeNetBottomPx - with(density) { 12.dp.toPx() }).coerceAtLeast(0f)
+            (focusedBottomPx - visibleBottomPx).coerceIn(0f, imeNetBottomPx.toFloat())
+        } else {
+            0f
+        }
         Box(
             Modifier.fillMaxSize()
                 .padding(padding)
-                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
+                .windowInsetsPadding(
+                    if (resizeForIme) WindowInsets.ime.union(WindowInsets.navigationBars)
+                    else WindowInsets.navigationBars
+                )
+                .clipToBounds()
+                .onSizeChanged { geckoHeightPx = it.height }
                 .pointerInput(addressFocused, imeVisible) {
                 if (!addressFocused || imeVisible) return@pointerInput
                 awaitPointerEventScope {
@@ -3425,10 +3466,66 @@ private fun BrowserContent(
                                     }
                                 }
                                 setSession(attachedSession)
+                                attachedSession.textInput.getDelegate()?.let { baseDelegate ->
+                                    val imeHandler = Handler(Looper.getMainLooper())
+                                    var pendingHide: Runnable? = null
+                                    val cancelPendingHide = {
+                                        pendingHide?.let { imeHandler.removeCallbacks(it) }
+                                        pendingHide = null
+                                    }
+                                    attachedSession.textInput.setDelegate(object : GeckoSession.TextInputDelegate {
+                                        override fun restartInput(session: GeckoSession, reason: Int) {
+                                            if (reason == GeckoSession.TextInputDelegate.RESTART_REASON_FOCUS) {
+                                                cancelPendingHide()
+                                            }
+                                            baseDelegate.restartInput(session, reason)
+                                        }
+
+                                        override fun showSoftInput(session: GeckoSession) {
+                                            cancelPendingHide()
+                                            baseDelegate.showSoftInput(session)
+                                        }
+
+                                        override fun hideSoftInput(session: GeckoSession) {
+                                            cancelPendingHide()
+                                            val runnable = Runnable {
+                                                pendingHide = null
+                                                if (isAttachedToWindow) baseDelegate.hideSoftInput(session)
+                                            }
+                                            pendingHide = runnable
+                                            imeHandler.postDelayed(runnable, 140L)
+                                        }
+
+                                        override fun updateSelection(
+                                            session: GeckoSession,
+                                            selStart: Int,
+                                            selEnd: Int,
+                                            compositionStart: Int,
+                                            compositionEnd: Int
+                                        ) {
+                                            baseDelegate.updateSelection(session, selStart, selEnd, compositionStart, compositionEnd)
+                                        }
+
+                                        override fun updateExtractedText(
+                                            session: GeckoSession,
+                                            request: ExtractedTextRequest,
+                                            text: ExtractedText
+                                        ) {
+                                            baseDelegate.updateExtractedText(session, request, text)
+                                        }
+
+                                        override fun updateCursorAnchorInfo(
+                                            session: GeckoSession,
+                                            info: CursorAnchorInfo
+                                        ) {
+                                            baseDelegate.updateCursorAnchorInfo(session, info)
+                                        }
+                                    })
+                                }
                                 doOnAttach { post { browser.onWebViewAttached(attachedSession, this) } }
                             }
                         },
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier.fillMaxSize().graphicsLayer { translationY = -panY },
                         onRelease = {
                             browser.detachWebView(it)
                             it.releaseSession()

@@ -17,7 +17,11 @@ internal object PlatformPip {
     ) {
         session.setPictureInPictureDelegate(object :
             PictureInPictureController.SessionPictureInPicture.Delegate {
-            override fun onEnterPictureInPicture(source: GeckoSession, token: String) {
+            override fun onEnterPictureInPicture(
+                source: GeckoSession,
+                token: String,
+                details: PictureInPictureController.VideoDetails
+            ) {
                 val clonedSettings = GeckoSessionSettings.Builder()
                     .usePrivateMode(source.settings.usePrivateMode)
                     .pictureInPictureToken(token)

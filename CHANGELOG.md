@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.7
+
+- Keep the soft keyboard open when submitting chat messages (such as in Owncast) by preventing non-editable buttons from stealing focus on `mousedown` and debouncing transient blur-triggered `hideSoftInput` calls in `TextInputDelegate`.
+- Stop resizing the web page layout viewport when the soft keyboard opens on web pages, and pan the `GeckoView` container 1:1 with `WindowInsets.ime` so the focused input stays visible above the keyboard without squishing page layouts or triggering false landscape states.
+
 ## 4.6
 
 - Speed up and stabilize the text-selection floating toolbar (`Copy`, `Select All`, and external text actions) by configuring `BasicSelectionActionDelegate` with `invalidate()` on `onShowActionRequest` and tuning `ui.click_hold_context_menus.delay`.
