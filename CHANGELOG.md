@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.2
+
+- Display the **"Continue to &lt;App&gt;"** snackbar through the top `SnackbarHost` so it matches Password Manager and Downloads snackbar placement and styling.
+
 ## 4.1
 
 - Fix Google Search pages being replaced in tab Back/Forward history by only treating actual HTTP redirects (`isRedirect`) as automatic redirects.

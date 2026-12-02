@@ -3147,6 +3147,24 @@ private fun BrowserContent(
         }
         PasswordManager.pendingSave = null
     }
+    LaunchedEffect(browser.externalAppChoice) {
+        val target = browser.externalAppChoice ?: return@LaunchedEffect
+        snackbarHostState.currentSnackbarData?.dismiss()
+        val res = snackbarHostState.showSnackbar(
+            message = "Continue to ${target.appLabel}",
+            actionLabel = "Continue",
+            withDismissAction = true,
+            duration = SnackbarDuration.Long
+        )
+        if (res == SnackbarResult.ActionPerformed) {
+            runCatching { pwdContext.startActivity(target.intent) }.onFailure {
+                target.fallbackUrl?.let(browser::launchExternalFallback)
+            }
+        }
+        if (browser.externalAppChoice === target) {
+            browser.externalAppChoice = null
+        }
+    }
     DisposableEffect(tabs.downloads) {
         fun showDownloadBanner(message: String) {
             uiScope.launch {
@@ -3720,47 +3738,6 @@ private fun BrowserContent(
                         }
                     }
                 }
-            }
-        }
-    }
-    if (!inPip && screen == Screen.Browser) browser.externalAppChoice?.let { target ->
-        val context = LocalContext.current
-        LaunchedEffect(target) {
-            kotlinx.coroutines.delay(6_000L)
-            if (browser.externalAppChoice === target) browser.externalAppChoice = null
-        }
-        val snackbarTextColor = MaterialTheme.colorScheme.inverseOnSurface
-        val snackbarActionColor = if (tabs.dark) Color(0xFF394EB3) else Color(0xFFBFC7FF)
-        Box(
-            Modifier
-                .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
-                .padding(16.dp),
-            contentAlignment = Alignment.BottomCenter
-        ) {
-            Snackbar(
-                containerColor = MaterialTheme.colorScheme.inverseSurface,
-                contentColor = snackbarTextColor,
-                actionContentColor = snackbarActionColor,
-                dismissActionContentColor = snackbarTextColor,
-                action = {
-                    TextButton(
-                        onClick = {
-                            browser.externalAppChoice = null
-                            runCatching { context.startActivity(target.intent) }.onFailure {
-                                target.fallbackUrl?.let(browser::launchExternalFallback)
-                            }
-                        },
-                        colors = ButtonDefaults.textButtonColors(contentColor = snackbarActionColor)
-                    ) { Text("Continue") }
-                },
-                dismissAction = {
-                    IconButton(onClick = { browser.externalAppChoice = null }) {
-                        Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = snackbarTextColor)
-                    }
-                }
-            ) {
-                Text("Continue to ${target.appLabel}", color = snackbarTextColor)
             }
         }
     }
