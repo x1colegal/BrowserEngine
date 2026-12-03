@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.11
+
+- Fix the floating text selection toolbar disappearing on zoomed/overflowing pages when `BasicSelectionActionDelegate.onGetContentRect` maps `screenRect` offscreen (e.g. negative `outRect`), by falling back to window-clamped `screenRect` coordinates and deduplicating rapid `onShowActionRequest` invalidations.
+- Dismiss stuck `GeckoSession` magnifiers and re-show the floating selection toolbar `120ms` after `ACTION_UP`/`ACTION_CANCEL` when a selection remains active.
+
 ## 4.10
 
 - Fix pull-to-refresh triggering while scrolled down inside inner scrollable containers (such as SPAs and chats) by checking `window.scrollY` and ancestor `scrollTop` on `touchstart`/`scroll` in `page.js`, and fix `BrowserGeckoView` pull tracking (`pullStartTime`, `380ms` hold window, horizontal tolerance).

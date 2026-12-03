@@ -1158,10 +1158,13 @@ private class BrowserGeckoView(context: Context) : GeckoView(context) {
     private var pullStartY = 0f
     private var pullStartTime = 0L
     private var currentPullPx = 0f
+    var onTouchEnd: (() -> Unit)? = null
+    private val touchEndRunnable = Runnable { onTouchEnd?.invoke() }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                removeCallbacks(touchEndRunnable)
                 pressStartedAt = event.eventTime
                 pressX = event.x
                 pressY = event.y
@@ -1218,6 +1221,8 @@ private class BrowserGeckoView(context: Context) : GeckoView(context) {
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 resetContextPress()
+                removeCallbacks(touchEndRunnable)
+                postDelayed(touchEndRunnable, 120L)
                 if (pullActive) {
                     val triggered = event.actionMasked == MotionEvent.ACTION_UP &&
                         pullTriggerThresholdPx > 0f &&
@@ -3588,17 +3593,61 @@ private fun BrowserContent(
                                 if (hostActivity != null) {
                                     attachedSession.selectionActionDelegate = object :
                                         org.mozilla.geckoview.BasicSelectionActionDelegate(hostActivity, true) {
+                                        private var lastSelText: String? = null
+                                        private var lastSelRect: android.graphics.RectF? = null
+
                                         override fun onShowActionRequest(
                                             session: GeckoSession,
                                             selection: GeckoSession.SelectionActionDelegate.Selection
                                         ) {
+                                            if (selection.text.isEmpty() &&
+                                                !selection.isActionAvailable(GeckoSession.SelectionActionDelegate.ACTION_PASTE)
+                                            ) {
+                                                mActionMode?.finish()
+                                                return
+                                            }
+                                            val prev = lastSelRect
+                                            val cur = selection.screenRect
+                                            if (mActionMode != null && lastSelText == selection.text && prev != null && cur != null &&
+                                                abs(prev.left - cur.left) < 2f && abs(prev.top - cur.top) < 2f &&
+                                                abs(prev.right - cur.right) < 2f && abs(prev.bottom - cur.bottom) < 2f
+                                            ) {
+                                                return
+                                            }
+                                            lastSelText = selection.text
+                                            lastSelRect = cur?.let { android.graphics.RectF(it) }
                                             browser.hasTextSelection = true
                                             super.onShowActionRequest(session, selection)
+                                        }
+
+                                        override fun onGetContentRect(
+                                            mode: android.view.ActionMode?,
+                                            view: View?,
+                                            outRect: android.graphics.Rect
+                                        ) {
+                                            super.onGetContentRect(mode, view, outRect)
+                                            val selRect = mSelection?.screenRect ?: return
+                                            if (view == null || view.width <= 0 || view.height <= 0) return
+                                            val offscreen = outRect.bottom <= 0 || outRect.right <= 0 ||
+                                                outRect.top >= view.height || outRect.left >= view.width
+                                            if (offscreen) {
+                                                val winLoc = IntArray(2)
+                                                this@apply.getLocationInWindow(winLoc)
+                                                val left = (selRect.left + winLoc[0]).toInt().coerceIn(0, view.width - 1)
+                                                val top = (selRect.top + winLoc[1]).toInt().coerceIn(0, view.height - 1)
+                                                val right = (selRect.right + winLoc[0]).toInt().coerceIn(left + 1, view.width)
+                                                val bottom = (selRect.bottom + winLoc[1]).toInt().coerceIn(top + 1, view.height)
+                                                outRect.set(left, top, right, bottom)
+                                            } else {
+                                                outRect.intersect(0, 0, view.width, view.height)
+                                            }
                                         }
 
                                         override fun onHideAction(session: GeckoSession, reason: Int) {
                                             if (reason == GeckoSession.SelectionActionDelegate.HIDE_REASON_NO_SELECTION) {
                                                 browser.hasTextSelection = false
+                                                lastSelText = null
+                                                lastSelRect = null
                                             }
                                             if (reason == GeckoSession.SelectionActionDelegate.HIDE_REASON_INVISIBLE_SELECTION &&
                                                 mSelection?.text?.isNotEmpty() == true
@@ -3610,6 +3659,22 @@ private fun BrowserContent(
                                     }
                                 }
                                 setSession(attachedSession)
+                                onTouchEnd = {
+                                    if (browser.hasTextSelection) {
+                                        runCatching {
+                                            val getMag = GeckoSession::class.java.getDeclaredMethod("getMagnifier").apply {
+                                                isAccessible = true
+                                            }
+                                            val mag = getMag.invoke(attachedSession)
+                                            mag?.javaClass?.getMethod("dismiss")?.invoke(mag)
+                                        }
+                                        val selDelegate = attachedSession.selectionActionDelegate as? org.mozilla.geckoview.BasicSelectionActionDelegate
+                                        val activeSel = selDelegate?.selection
+                                        if (activeSel != null && activeSel.text.isNotEmpty()) {
+                                            selDelegate.onShowActionRequest(attachedSession, activeSel)
+                                        }
+                                    }
+                                }
                                 attachedSession.textInput.getDelegate()?.let { baseDelegate ->
                                     val imeHandler = Handler(Looper.getMainLooper())
                                     var pendingHide: Runnable? = null
