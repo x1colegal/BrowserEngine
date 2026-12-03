@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.9
+
+- Keep `GeckoView` mounted (hidden with `View.INVISIBLE`) while viewing Settings and other in-app screens so returning to a web page never shows a blank white compositor surface until scrolling.
+- Preserve ExoPlayer playback position when entering and exiting PiP (`setMediaItem(..., positionMs)` + `STATE_READY` seek fallback and `BrowserSession` position persistence), and restore `file://`/`content://` media tabs via `openMedia` instead of falling back to Simple Home.
+- Fix image/link long-press context menu not opening (align `ui.click_hold_context_menus.delay` to `500ms` with `420ms` minimum hold check in `consumeContextPress`).
+- Add Chrome-style pull-to-refresh on web pages (enabled by the `pull_to_refresh` server experiment) and move the Connection details info button into the Reload button's slot in the address bar.
+
 ## 4.8
 
 - Restore `WindowInsets.ime` padding on the address bar history suggestions overlay so it stays scrollable above the soft keyboard without resizing the underlying web page.

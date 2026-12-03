@@ -134,11 +134,21 @@ class PipActivity : Activity() {
                     MediaItem.Builder()
                         .setUri(url)
                         .apply { if (mime != null) setMimeType(mime) }
-                        .build()
+                        .build(),
+                    positionMs
                 )
-                if (positionMs > 0L) seekTo(positionMs)
                 playWhenReady = initialPlaying
+                var appliedInitialSeek = positionMs <= 0L
                 addListener(object : Player.Listener {
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        if (playbackState == Player.STATE_READY && !appliedInitialSeek) {
+                            appliedInitialSeek = true
+                            if (currentPosition < positionMs - 1_500L && isCurrentMediaItemSeekable) {
+                                seekTo(positionMs)
+                            }
+                        }
+                        updateParams()
+                    }
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
                         updateParams()
                     }

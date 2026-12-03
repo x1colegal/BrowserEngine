@@ -53,8 +53,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -459,7 +461,8 @@ class MainActivity : ComponentActivity() {
         val mediaTarget = tab.media ?: return false
         if (Build.VERSION.SDK_INT < 26 || !supportsPip || PipSessionHost.session != null || PipSessionHost.exoTabId != null) return false
         val exo = nativePlayer
-        val posMs = exo?.currentPosition?.coerceAtLeast(0L) ?: 0L
+        val posMs = (exo?.currentPosition?.takeIf { it > 0L } ?: tab.mediaPositionMs).coerceAtLeast(0L)
+        tab.mediaPositionMs = posMs
         val playing = exo?.let { it.isPlaying || it.playWhenReady } ?: true
         val aspect = aspectOverride ?: exo?.videoSize?.let { size ->
             if (size.width > 0 && size.height > 0) {
@@ -472,6 +475,7 @@ class MainActivity : ComponentActivity() {
         PipSessionHost.exoTabId = tab.id
         PipSessionHost.exoLaunchId = launchId
         PipSessionHost.onExoClosed = { closedPos, wasPlaying ->
+            if (closedPos > 0L) tab.mediaPositionMs = closedPos
             nativePlayer?.takeIf { browser.current === tab && tab.media == mediaTarget }?.let { p ->
                 val userResumedMain = p.playWhenReady || p.isPlaying
                 if (closedPos > 0L) p.seekTo(closedPos)
@@ -905,10 +909,13 @@ private class BrowserTabs(
     }
 
     fun newTab(url: String = "", popup: Boolean = false, parentTabId: Long? = null): BrowserSession {
-        val home = !popup && (url.isEmpty() || url.substringBefore('#') == HOME_URL)
+        val mediaMime = if (!popup && (url.startsWith("file://", ignoreCase = true) || url.startsWith("content://", ignoreCase = true))) {
+            BrowserNetwork.mediaMime(url, null)
+        } else null
+        val home = !popup && mediaMime == null && (url.isEmpty() || url.substringBefore('#') == HOME_URL)
         val tabId = nextTabId++
         val tab = BrowserSession(
-            tabId, appContext, runtime, preferences, if (home) "" else url, popup, parentTabId, downloads, history, executor,
+            tabId, appContext, runtime, preferences, if (home || mediaMime != null) "" else url, popup, parentTabId, downloads, history, executor,
             incognito, filePicker, { customCertificateWarning }, ::showHome
         ) { destination ->
             newTab(url = destination, popup = true, parentTabId = tabId).session
@@ -916,8 +923,12 @@ private class BrowserTabs(
         tabs.add(tab)
         if (extensionReady) tab.startInspector(inspector)
         select(tab)
-        // A new tab has no web history to mark. Start on the native Home directly.
-        if (home) showHome(tab)
+        if (mediaMime != null) {
+            tab.openMedia(MediaTarget(url, mediaMime, playUrl = url))
+        } else if (home) {
+            // A new tab has no web history to mark. Start on the native Home directly.
+            showHome(tab)
+        }
         return tab
     }
 
@@ -1134,20 +1145,82 @@ private class BrowserGeckoView(context: Context) : GeckoView(context) {
     private var pressX = 0f
     private var pressY = 0f
 
+    var pullEnabled = false
+    var isAtTop = true
+    var isRefreshing = false
+    var pullTriggerThresholdPx = 0f
+    var onPullProgress: ((Float) -> Unit)? = null
+    var onPullRelease: ((Boolean) -> Unit)? = null
+
+    private var pullTracking = false
+    private var pullActive = false
+    private var pullStartX = 0f
+    private var pullStartY = 0f
+    private var currentPullPx = 0f
+
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 pressStartedAt = event.eventTime
                 pressX = event.x
                 pressY = event.y
+                pullTracking = pullEnabled && isAtTop && !isRefreshing && event.pointerCount == 1
+                pullActive = false
+                pullStartX = event.x
+                pullStartY = event.y
+                currentPullPx = 0f
             }
             MotionEvent.ACTION_MOVE -> {
                 val dx = event.x - pressX
                 val dy = event.y - pressY
                 if (dx * dx + dy * dy > touchSlop * touchSlop) resetContextPress()
+
+                if (pullTracking && event.pointerCount == 1) {
+                    val pullDy = event.y - pullStartY
+                    val pullDx = event.x - pullStartX
+                    if (!pullActive) {
+                        if (pullDy > touchSlop && pullDy > abs(pullDx) * 1.2f) {
+                            pullActive = true
+                            resetContextPress()
+                            val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                            super.dispatchTouchEvent(cancel)
+                            cancel.recycle()
+                        } else if (abs(pullDy) > touchSlop || abs(pullDx) > touchSlop) {
+                            pullTracking = false
+                        }
+                    }
+                    if (pullActive) {
+                        currentPullPx = ((pullDy - touchSlop).coerceAtLeast(0f)) * 0.5f
+                        onPullProgress?.invoke(currentPullPx)
+                        return true
+                    }
+                }
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN ->
+            MotionEvent.ACTION_POINTER_DOWN -> {
                 resetContextPress()
+                if (pullActive) {
+                    pullActive = false
+                    pullTracking = false
+                    currentPullPx = 0f
+                    onPullRelease?.invoke(false)
+                    return true
+                }
+                pullTracking = false
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                resetContextPress()
+                if (pullActive) {
+                    val triggered = event.actionMasked == MotionEvent.ACTION_UP &&
+                        pullTriggerThresholdPx > 0f &&
+                        currentPullPx >= pullTriggerThresholdPx
+                    pullActive = false
+                    pullTracking = false
+                    currentPullPx = 0f
+                    onPullRelease?.invoke(triggered)
+                    return true
+                }
+                pullTracking = false
+            }
         }
         return super.dispatchTouchEvent(event)
     }
@@ -1157,8 +1230,9 @@ private class BrowserGeckoView(context: Context) : GeckoView(context) {
     }
 
     fun consumeContextPress(): Boolean {
+        val minHoldMs = minOf(420L, ViewConfiguration.getLongPressTimeout().toLong())
         if (!isShown || !hasWindowFocus() || pressStartedAt < 0 ||
-            android.os.SystemClock.uptimeMillis() - pressStartedAt < ViewConfiguration.getLongPressTimeout()
+            android.os.SystemClock.uptimeMillis() - pressStartedAt < minHoldMs
         ) return false
         resetContextPress()
         return true
@@ -1421,6 +1495,8 @@ private class BrowserSession(
         session.setActive(false)
         applyDesktopSettings(desktopModeFor(target.url))
         media = target
+        nativeHome = false
+        mediaPositionMs = 0L
         mediaSecurity = null
         mediaCertificate = null
         updateMediaCertificate(target.url, entry.certificate)
@@ -1436,6 +1512,7 @@ private class BrowserSession(
     val hasForwardEntry get() = navigationHistory.canGoForward
 
     private var mediaTarget by mutableStateOf<MediaTarget?>(null)
+    var mediaPositionMs by mutableLongStateOf(0L)
     var media: MediaTarget?
         get() = mediaTarget
         set(value) {
@@ -1496,6 +1573,8 @@ private class BrowserSession(
     var nativeHome by mutableStateOf(false)
         private set
     var focusedInputBottomRatio by mutableStateOf<Float?>(null)
+        private set
+    var atTop by mutableStateOf(true)
         private set
     private var inspector: WebExtension? = null
     var homeLoading by mutableStateOf(false)
@@ -1835,6 +1914,14 @@ private class BrowserSession(
             }
         }
 
+        session.scrollDelegate = object : GeckoSession.ScrollDelegate {
+            override fun onScrollChanged(session: GeckoSession, scrollX: Int, scrollY: Int) {
+                if (session === this@BrowserSession.session) {
+                    atTop = scrollY <= 2
+                }
+            }
+        }
+
         session.progressDelegate = object : GeckoSession.ProgressDelegate {
             override fun onPageStart(session: GeckoSession, url: String) {
                 if (session === this@BrowserSession.session && !homeEntryActive && media == null) findDocument++
@@ -1857,6 +1944,7 @@ private class BrowserSession(
                     webPipRequested = false
                     webPlaying = false
                     focusedInputBottomRatio = null
+                    atTop = true
                     webVideoPlaying = false
                     webVideoAspect = null
                     webMediaSession = null
@@ -2539,6 +2627,7 @@ private class BrowserSession(
         if (previous.isOpen) previous.close()
         fullscreen = false
         focusedInputBottomRatio = null
+        atTop = true
         webPlaying = false
         webVideoPlaying = false
         webVideoAspect = null
@@ -2574,6 +2663,7 @@ private class BrowserSession(
         }
         nativeHome = useNativeFeed
         focusedInputBottomRatio = null
+        atTop = true
         finishHomeLoading()
         media = null
         pendingUrl = null
@@ -3274,22 +3364,33 @@ private fun BrowserContent(
                             }
                         }
                     )
+                    val pullToRefreshEnabled = ServerExperiment.PULL_TO_REFRESH.key in activeExperiments
                     val edited = address.text.toString() != displayedUrl
-                    NavigationIcon(
-                        if (edited) Icons.AutoMirrored.Filled.ArrowForward else Icons.Default.Refresh,
-                        if (edited) "Go" else "Reload",
-                        enabled = edited || tabs.canReload(browser)
-                    ) { if (edited) submit() else tabs.reload(browser) }
+                    if (pullToRefreshEnabled && !edited) {
+                        NavigationIcon(
+                            if (ServerExperiment.CONNECTION_INFO_ICON.key in activeExperiments) Icons.Default.Info
+                            else Icons.Default.MoreVert,
+                            "Connection details"
+                        ) { screen = Screen.Connection }
+                    } else {
+                        NavigationIcon(
+                            if (edited) Icons.AutoMirrored.Filled.ArrowForward else Icons.Default.Refresh,
+                            if (edited) "Go" else "Reload",
+                            enabled = edited || tabs.canReload(browser)
+                        ) { if (edited) submit() else tabs.reload(browser) }
+                    }
                 }
                 TabCounter(tabs.tabs.size) {
                     focus.clearFocus()
                     openTabs()
                 }
-                NavigationIcon(
-                    if (ServerExperiment.CONNECTION_INFO_ICON.key in activeExperiments) Icons.Default.Info
-                    else Icons.Default.MoreVert,
-                    "Connection details"
-                ) { screen = Screen.Connection }
+                if (ServerExperiment.PULL_TO_REFRESH.key !in activeExperiments) {
+                    NavigationIcon(
+                        if (ServerExperiment.CONNECTION_INFO_ICON.key in activeExperiments) Icons.Default.Info
+                        else Icons.Default.MoreVert,
+                        "Connection details"
+                    ) { screen = Screen.Connection }
+                }
                 var lastOptionsDismissAtMs by remember { mutableStateOf(0L) }
                 val optionsTransition = remember { androidx.compose.animation.core.MutableTransitionState(false) }
                 optionsTransition.targetState = options
@@ -3397,6 +3498,20 @@ private fun BrowserContent(
             }
         }
     }) { padding ->
+        val pullToRefreshEnabled = ServerExperiment.PULL_TO_REFRESH.key in activeExperiments
+        val canPullToRefresh = pullToRefreshEnabled && screen == Screen.Browser &&
+            !browser.nativeHome && media == null && browser.url.isNotEmpty() &&
+            !browser.fullscreen && !inPip && tabs.canReload(browser)
+        val pullThresholdPx = with(density) { 72.dp.toPx() }
+        val pullMaxOffsetPx = with(density) { 96.dp.toPx() }
+        var pullDistancePx by remember(browser.session) { mutableFloatStateOf(0f) }
+        var pullRefreshing by remember(browser.session) { mutableStateOf(false) }
+        LaunchedEffect(pullRefreshing, browser.progress) {
+            if (pullRefreshing) {
+                kotlinx.coroutines.delay(350L)
+                if (browser.progress >= 100) pullRefreshing = false
+            }
+        }
         val isSettingsScreen = screen in setOf(
             Screen.Settings, Screen.Theme, Screen.HttpVersions, Screen.TlsCiphers, Screen.Cookies
         )
@@ -3441,10 +3556,12 @@ private fun BrowserContent(
                         media, browser.desktop, tabs.executor, lifecycleOwner,
                         supportsPip, inPip, nativeFullscreen, enterPip,
                         { nativeFullscreen = !nativeFullscreen }, onNativePlayer,
+                        initialPositionMs = browser.mediaPositionMs,
+                        onPositionChanged = { browser.mediaPositionMs = it },
                         onMediaCertificate = browser::updateMediaCertificate
                     )
                 }
-            } else if (!isSettingsScreen) {
+            } else if (media == null) {
                 key(browser.session) {
                     AndroidView(
                         factory = { context ->
@@ -3535,8 +3652,62 @@ private fun BrowserContent(
                                 browser.url.isNotEmpty() && browser.failure == null
                             if (!showSource) it.resetContextPress()
                             it.visibility = if (showSource) View.VISIBLE else View.INVISIBLE
+                            it.pullEnabled = canPullToRefresh && showSource
+                            it.isAtTop = browser.atTop
+                            it.isRefreshing = pullRefreshing
+                            it.pullTriggerThresholdPx = pullThresholdPx
+                            it.onPullProgress = { px -> pullDistancePx = px.coerceIn(0f, pullMaxOffsetPx) }
+                            it.onPullRelease = { triggered ->
+                                pullDistancePx = 0f
+                                if (triggered && canPullToRefresh) {
+                                    pullRefreshing = true
+                                    tabs.reload(browser)
+                                }
+                            }
                         }
                     )
+                }
+            }
+            if (canPullToRefresh && (pullDistancePx > 1f || pullRefreshing)) {
+                val progress = if (pullRefreshing) 1f else (pullDistancePx / pullThresholdPx).coerceIn(0f, 1f)
+                val targetY = if (pullRefreshing) pullThresholdPx else pullDistancePx
+                val indicatorOffsetPx = targetY - with(density) { 48.dp.toPx() }
+                val indicatorAlpha = if (pullRefreshing) 1f else (progress * 1.4f).coerceIn(0f, 1f)
+                val indicatorScale = if (pullRefreshing) 1f else (0.65f + 0.35f * progress).coerceIn(0.65f, 1f)
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .zIndex(8f)
+                        .size(40.dp)
+                        .graphicsLayer {
+                            translationY = indicatorOffsetPx
+                            alpha = indicatorAlpha
+                            scaleX = indicatorScale
+                            scaleY = indicatorScale
+                        },
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shadowElevation = 6.dp,
+                    tonalElevation = 3.dp
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        if (pullRefreshing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.5.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        } else {
+                            CircularProgressIndicator(
+                                progress = { (progress * 0.8f).coerceIn(0.05f, 0.8f) },
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .graphicsLayer { rotationZ = progress * 220f },
+                                strokeWidth = 2.5.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
                 }
             }
             when {
@@ -4395,6 +4566,8 @@ private fun CertificateName(name: android.net.http.SslCertificate.DName) {
     enterPip: (Rational) -> Boolean,
     toggleFullscreen: () -> Unit,
     onNativePlayer: (Player?) -> Unit,
+    initialPositionMs: Long = 0L,
+    onPositionChanged: (Long) -> Unit = {},
     onMediaCertificate: (String, java.security.cert.X509Certificate?) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
@@ -4452,7 +4625,10 @@ private fun CertificateName(name: android.net.http.SslCertificate.DName) {
                             }
                         }
                     })
-                    setMediaItem(MediaItem.Builder().setUri(resolvedPlayUrl).setMimeType(target.mime).build())
+                    setMediaItem(
+                        MediaItem.Builder().setUri(resolvedPlayUrl).setMimeType(target.mime).build(),
+                        initialPositionMs.coerceAtLeast(0L)
+                    )
                     prepare()
                     playWhenReady = true
                 }
@@ -4465,10 +4641,16 @@ private fun CertificateName(name: android.net.http.SslCertificate.DName) {
     DisposableEffect(player, lifecycle) {
         onNativePlayer(player)
         val observer = object : DefaultLifecycleObserver {
-            override fun onStop(owner: LifecycleOwner) { player.pause() }
+            override fun onStop(owner: LifecycleOwner) {
+                val pos = player.currentPosition.coerceAtLeast(0L)
+                if (pos > 0L) onPositionChanged(pos)
+                player.pause()
+            }
         }
         lifecycle.addObserver(observer)
         onDispose {
+            val pos = player.currentPosition.coerceAtLeast(0L)
+            if (pos > 0L) onPositionChanged(pos)
             lifecycle.removeObserver(observer)
             onNativePlayer(null)
             player.release()

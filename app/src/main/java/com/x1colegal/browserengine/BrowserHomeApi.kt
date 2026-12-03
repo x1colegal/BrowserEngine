@@ -442,7 +442,8 @@ internal enum class ServerExperiment(val key: String) {
     WEATHER_DETAILS("weather_details"),
     TAB_THUMBNAILS("tab_thumbnails"),
     CONTEXT_MENU_ACTIONS("context_menu_actions"),
-    HOME_TABS("home_tabs")
+    HOME_TABS("home_tabs"),
+    PULL_TO_REFRESH("pull_to_refresh")
 }
 
 internal data class HomeTabConfig(val uiName: String, val internalName: String)

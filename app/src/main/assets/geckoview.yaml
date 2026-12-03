@@ -9,4 +9,4 @@ prefs:
   media.videocontrols.picture-in-picture.enabled: true
   dom.min_background_timeout_value: 4
   dom.timeout.enable_budget_timer_throttling: false
-  ui.click_hold_context_menus.delay: 400
+  ui.click_hold_context_menus.delay: 500
