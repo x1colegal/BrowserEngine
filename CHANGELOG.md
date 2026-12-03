@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.10
+
+- Fix pull-to-refresh triggering while scrolled down inside inner scrollable containers (such as SPAs and chats) by checking `window.scrollY` and ancestor `scrollTop` on `touchstart`/`scroll` in `page.js`, and fix `BrowserGeckoView` pull tracking (`pullStartTime`, `380ms` hold window, horizontal tolerance).
+- Prevent pull-to-refresh from hijacking text selection or handle drags (`hasTextSelection`), tune `ui.click_hold_context_menus.delay` to `450ms`, and ignore spurious `HIDE_REASON_INVISIBLE_SELECTION` in `BasicSelectionActionDelegate.onHideAction` so the floating selection toolbar stays visible.
+
 ## 4.9
 
 - Keep `GeckoView` mounted (hidden with `View.INVISIBLE`) while viewing Settings and other in-app screens so returning to a web page never shows a blank white compositor surface until scrolling.

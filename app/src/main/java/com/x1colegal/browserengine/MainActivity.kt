@@ -1156,6 +1156,7 @@ private class BrowserGeckoView(context: Context) : GeckoView(context) {
     private var pullActive = false
     private var pullStartX = 0f
     private var pullStartY = 0f
+    private var pullStartTime = 0L
     private var currentPullPx = 0f
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
@@ -1164,10 +1165,11 @@ private class BrowserGeckoView(context: Context) : GeckoView(context) {
                 pressStartedAt = event.eventTime
                 pressX = event.x
                 pressY = event.y
-                pullTracking = pullEnabled && isAtTop && !isRefreshing && event.pointerCount == 1
+                pullTracking = pullEnabled && !isRefreshing && event.pointerCount == 1
                 pullActive = false
                 pullStartX = event.x
                 pullStartY = event.y
+                pullStartTime = event.eventTime
                 currentPullPx = 0f
             }
             MotionEvent.ACTION_MOVE -> {
@@ -1179,18 +1181,25 @@ private class BrowserGeckoView(context: Context) : GeckoView(context) {
                     val pullDy = event.y - pullStartY
                     val pullDx = event.x - pullStartX
                     if (!pullActive) {
-                        if (pullDy > touchSlop && pullDy > abs(pullDx) * 1.2f) {
-                            pullActive = true
-                            resetContextPress()
-                            val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
-                            super.dispatchTouchEvent(cancel)
-                            cancel.recycle()
-                        } else if (abs(pullDy) > touchSlop || abs(pullDx) > touchSlop) {
+                        val activationSlop = touchSlop * 1.5f
+                        if (event.eventTime - pullStartTime > 380L) {
+                            pullTracking = false
+                        } else if (pullDy > activationSlop && pullDy > abs(pullDx) * 1.2f) {
+                            if (!isAtTop) {
+                                pullTracking = false
+                            } else {
+                                pullActive = true
+                                resetContextPress()
+                                val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                                super.dispatchTouchEvent(cancel)
+                                cancel.recycle()
+                            }
+                        } else if (pullDy < -touchSlop || (abs(pullDx) > activationSlop && abs(pullDx) > abs(pullDy))) {
                             pullTracking = false
                         }
                     }
                     if (pullActive) {
-                        currentPullPx = ((pullDy - touchSlop).coerceAtLeast(0f)) * 0.5f
+                        currentPullPx = ((pullDy - touchSlop * 1.5f).coerceAtLeast(0f)) * 0.5f
                         onPullProgress?.invoke(currentPullPx)
                         return true
                     }
@@ -1230,7 +1239,7 @@ private class BrowserGeckoView(context: Context) : GeckoView(context) {
     }
 
     fun consumeContextPress(): Boolean {
-        val minHoldMs = minOf(420L, ViewConfiguration.getLongPressTimeout().toLong())
+        val minHoldMs = minOf(380L, ViewConfiguration.getLongPressTimeout().toLong())
         if (!isShown || !hasWindowFocus() || pressStartedAt < 0 ||
             android.os.SystemClock.uptimeMillis() - pressStartedAt < minHoldMs
         ) return false
@@ -1576,6 +1585,7 @@ private class BrowserSession(
         private set
     var atTop by mutableStateOf(true)
         private set
+    var hasTextSelection by mutableStateOf(false)
     private var inspector: WebExtension? = null
     var homeLoading by mutableStateOf(false)
         private set
@@ -1945,6 +1955,7 @@ private class BrowserSession(
                     webPlaying = false
                     focusedInputBottomRatio = null
                     atTop = true
+                    hasTextSelection = false
                     webVideoPlaying = false
                     webVideoAspect = null
                     webMediaSession = null
@@ -2112,6 +2123,8 @@ private class BrowserSession(
                                 "viewport=${message.optString("viewport")} protocol=${message.optString("nextHopProtocol")} " +
                                 "serviceWorker=${message.optBoolean("serviceWorker")} workerStart=${message.optDouble("workerStart", 0.0)}"
                         )
+                    } else if (message.optString("event") == "pull_state") {
+                        atTop = message.optBoolean("atTop", true)
                     } else if (message.optString("event") == "focused_rect") {
                         focusedInputBottomRatio = if (message.optBoolean("active", false)) {
                             message.optDouble("bottomRatio", Double.NaN)
@@ -2628,6 +2641,7 @@ private class BrowserSession(
         fullscreen = false
         focusedInputBottomRatio = null
         atTop = true
+        hasTextSelection = false
         webPlaying = false
         webVideoPlaying = false
         webVideoAspect = null
@@ -2664,6 +2678,7 @@ private class BrowserSession(
         nativeHome = useNativeFeed
         focusedInputBottomRatio = null
         atTop = true
+        hasTextSelection = false
         finishHomeLoading()
         media = null
         pendingUrl = null
@@ -3501,7 +3516,7 @@ private fun BrowserContent(
         val pullToRefreshEnabled = ServerExperiment.PULL_TO_REFRESH.key in activeExperiments
         val canPullToRefresh = pullToRefreshEnabled && screen == Screen.Browser &&
             !browser.nativeHome && media == null && browser.url.isNotEmpty() &&
-            !browser.fullscreen && !inPip && tabs.canReload(browser)
+            !browser.fullscreen && !inPip && !browser.hasTextSelection && tabs.canReload(browser)
         val pullThresholdPx = with(density) { 72.dp.toPx() }
         val pullMaxOffsetPx = with(density) { 96.dp.toPx() }
         var pullDistancePx by remember(browser.session) { mutableFloatStateOf(0f) }
@@ -3577,8 +3592,20 @@ private fun BrowserContent(
                                             session: GeckoSession,
                                             selection: GeckoSession.SelectionActionDelegate.Selection
                                         ) {
+                                            browser.hasTextSelection = true
                                             super.onShowActionRequest(session, selection)
-                                            mActionMode?.invalidate()
+                                        }
+
+                                        override fun onHideAction(session: GeckoSession, reason: Int) {
+                                            if (reason == GeckoSession.SelectionActionDelegate.HIDE_REASON_NO_SELECTION) {
+                                                browser.hasTextSelection = false
+                                            }
+                                            if (reason == GeckoSession.SelectionActionDelegate.HIDE_REASON_INVISIBLE_SELECTION &&
+                                                mSelection?.text?.isNotEmpty() == true
+                                            ) {
+                                                return
+                                            }
+                                            super.onHideAction(session, reason)
                                         }
                                     }
                                 }

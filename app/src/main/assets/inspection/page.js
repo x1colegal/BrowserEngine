@@ -136,4 +136,46 @@
       if (!activeEditable()) reportFocusedRect();
     }, 150);
   }, true);
+
+  let lastPullAtTop = null;
+  function sendPullState(atTop) {
+    if (window !== window.top || lastPullAtTop === atTop) return;
+    lastPullAtTop = atTop;
+    browser.runtime.sendNativeMessage("connection", {
+      event: "pull_state",
+      atTop
+    }).catch(() => {});
+  }
+
+  function isTargetAtTop(target) {
+    const winY = window.scrollY || window.pageYOffset ||
+      document.documentElement?.scrollTop || document.body?.scrollTop || 0;
+    if (winY > 1) return false;
+    let el = target && target.nodeType === 1 ? target : target?.parentElement;
+    while (el) {
+      if (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return false;
+      if ((el.scrollTop || 0) > 1) return false;
+      el = el.parentElement;
+    }
+    return true;
+  }
+
+  document.addEventListener("touchstart", e => {
+    const atTop = isTargetAtTop(e.target);
+    lastPullAtTop = atTop;
+    if (window === window.top) {
+      browser.runtime.sendNativeMessage("connection", {
+        event: "pull_state",
+        atTop
+      }).catch(() => {});
+    }
+  }, { capture: true, passive: true });
+  document.addEventListener("scroll", e => {
+    const target = e.target === document ? document.scrollingElement : e.target;
+    if (target && (target.scrollTop || 0) > 1) {
+      sendPullState(false);
+    } else if ((window.scrollY || window.pageYOffset || 0) <= 1) {
+      sendPullState(true);
+    }
+  }, { capture: true, passive: true });
 })();

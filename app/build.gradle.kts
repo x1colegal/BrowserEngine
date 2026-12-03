@@ -101,8 +101,8 @@ android {
         applicationId = "com.x1colegal.browserengine"
         minSdk = 21
         targetSdk = 36
-        versionCode = 54
-        versionName = "4.9"
+        versionCode = 55
+        versionName = "4.10"
     }
     flavorDimensions += "engine"
     productFlavors {
