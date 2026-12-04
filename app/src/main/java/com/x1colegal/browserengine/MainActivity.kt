@@ -1189,10 +1189,13 @@ private class BrowserGeckoView(context: Context) : GeckoView(context) {
                     val pullDy = event.y - pullStartY
                     val pullDx = event.x - pullStartX
                     if (!pullActive) {
-                        val activationSlop = touchSlop * 1.5f
-                        if (event.eventTime - pullStartTime > 380L) {
+                        val activationSlop = touchSlop * 3f
+                        val elapsed = event.eventTime - pullStartTime
+                        if (elapsed > 420L) {
                             pullTracking = false
-                        } else if (pullDy > activationSlop && pullDy > abs(pullDx) * 1.2f) {
+                        } else if (pullDy < -touchSlop || abs(pullDx) > touchSlop * 2f) {
+                            pullTracking = false
+                        } else if (elapsed >= 40L && pullDy > activationSlop && pullDy > abs(pullDx) * 2.0f) {
                             if (!isAtTop) {
                                 pullTracking = false
                             } else {
@@ -1202,12 +1205,10 @@ private class BrowserGeckoView(context: Context) : GeckoView(context) {
                                 super.dispatchTouchEvent(cancel)
                                 cancel.recycle()
                             }
-                        } else if (pullDy < -touchSlop || (abs(pullDx) > activationSlop && abs(pullDx) > abs(pullDy))) {
-                            pullTracking = false
                         }
                     }
                     if (pullActive) {
-                        currentPullPx = ((pullDy - touchSlop * 1.5f).coerceAtLeast(0f)) * 0.5f
+                        currentPullPx = ((pullDy - touchSlop * 3f).coerceAtLeast(0f)) * 0.5f
                         onPullProgress?.invoke(currentPullPx)
                         return true
                     }
@@ -3545,8 +3546,8 @@ private fun BrowserContent(
         val canPullToRefresh = pullToRefreshEnabled && screen == Screen.Browser &&
             !browser.nativeHome && media == null && browser.url.isNotEmpty() &&
             !browser.fullscreen && !inPip && !browser.hasTextSelection && tabs.canReload(browser)
-        val pullThresholdPx = with(density) { 72.dp.toPx() }
-        val pullMaxOffsetPx = with(density) { 96.dp.toPx() }
+        val pullThresholdPx = with(density) { 96.dp.toPx() }
+        val pullMaxOffsetPx = with(density) { 120.dp.toPx() }
         var pullDistancePx by remember(browser.session) { mutableFloatStateOf(0f) }
         var pullRefreshing by remember(browser.session) { mutableStateOf(false) }
         @OptIn(ExperimentalMaterial3Api::class)

@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.1
+
+- Harden web pull-to-refresh against accidental reloads while scrolling or interacting with pages (wait for JS `touchstart` `pull_state` before activating, require a stricter vertical pull threshold, and lock out horizontal/upward gestures).
+
 ## 5.0
 
 - Replace JSON strings stored in `AppPrefs` `.xml` files with native structured XML elements (`<array>`, `<object>`, and typed child tags), and automatically migrate any existing JSON-in-string entries on load.
