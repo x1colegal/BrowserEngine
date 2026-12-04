@@ -55,6 +55,7 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WaterDrop
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -341,7 +342,10 @@ internal fun NativeHomeScreen(
     searchLocations: suspend (String) -> List<WeatherLocationResult>,
     updateWeather: (location: String, label: String?) -> Unit,
     refreshWeather: () -> Unit,
-    retry: () -> Unit
+    retry: () -> Unit,
+    pullToRefreshEnabled: Boolean = false,
+    reloading: Boolean = false,
+    onReload: () -> Unit = {}
 ) {
     var query by remember { mutableStateOf("") }
     var editingLocation by remember { mutableStateOf(false) }
@@ -364,7 +368,8 @@ internal fun NativeHomeScreen(
         searchingLocations = false
     }
 
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+    @OptIn(ExperimentalMaterial3Api::class)
+    val feedContent: @Composable () -> Unit = {
         LazyColumn(
             modifier = Modifier.widthIn(max = 840.dp).fillMaxSize().imePadding(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
@@ -483,6 +488,22 @@ internal fun NativeHomeScreen(
                     HomeStoryCard(entry, executor, sessionClient, navigate)
                 }
             }
+        }
+    }
+
+    @OptIn(ExperimentalMaterial3Api::class)
+    if (pullToRefreshEnabled && (reloading || (!loading && backoffSeconds <= 0))) {
+        PullToRefreshBox(
+            isRefreshing = reloading,
+            onRefresh = onReload,
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            feedContent()
+        }
+    } else {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+            feedContent()
         }
     }
 

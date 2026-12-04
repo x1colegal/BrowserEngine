@@ -80,6 +80,8 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -967,7 +969,10 @@ private class BrowserTabs(
                     runCatching {
                         homeClient.loadNativeHome { seconds ->
                             homeScope.launch {
-                                if (homeRequests[tab] === requestJob) tab.homeBackoffSeconds = seconds
+                                if (homeRequests[tab] === requestJob) {
+                                    tab.homeBackoffSeconds = seconds
+                                    if (seconds > 0) tab.stopHomeReloadSpinner()
+                                }
                             }
                         }
                     }.onFailure {
@@ -1031,14 +1036,14 @@ private class BrowserTabs(
     }
 
     fun canReload(tab: BrowserSession): Boolean =
-        tab.media != null || !tab.nativeHome || !tab.homeReloading
+        tab.media != null || !tab.nativeHome || (!tab.homeLoading && !tab.homeReloading && tab.homeBackoffSeconds <= 0)
 
     fun reload(tab: BrowserSession) {
         if (!canReload(tab)) return
         if (tab.media == null && tab.nativeHome) {
             homeRequests.remove(tab)?.cancel()
             nativeHomeSections = null
-            nativeHomeWeather = null
+            if (!weatherUpdating) nativeHomeWeather = null
             loadNativeHome(tab, manualReload = true)
             refreshWeather()
         } else {
@@ -2550,16 +2555,32 @@ private class BrowserSession(
     var homeBackoffSeconds by mutableIntStateOf(0)
     var homeReloading by mutableStateOf(false)
         private set
+    private var homeReloadStartedAtMs = 0L
 
     fun beginHomeLoading(manualReload: Boolean) {
         homeBackoffSeconds = 0
+        homeReloadStartedAtMs = if (manualReload) android.os.SystemClock.uptimeMillis() else 0L
         homeReloading = manualReload
         homeLoading = true
     }
 
+    fun stopHomeReloadSpinner() {
+        val elapsed = android.os.SystemClock.uptimeMillis() - homeReloadStartedAtMs
+        val remaining = (350L - elapsed).coerceAtLeast(0L)
+        if (remaining == 0L) {
+            homeReloading = false
+        } else {
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                if (android.os.SystemClock.uptimeMillis() - homeReloadStartedAtMs >= 350L) {
+                    homeReloading = false
+                }
+            }, remaining)
+        }
+    }
+
     fun finishHomeLoading() {
         homeBackoffSeconds = 0
-        homeReloading = false
+        stopHomeReloadSpinner()
         homeLoading = false
     }
 
@@ -3526,6 +3547,17 @@ private fun BrowserContent(
         val pullMaxOffsetPx = with(density) { 96.dp.toPx() }
         var pullDistancePx by remember(browser.session) { mutableFloatStateOf(0f) }
         var pullRefreshing by remember(browser.session) { mutableStateOf(false) }
+        @OptIn(ExperimentalMaterial3Api::class)
+        val webPullState = rememberPullToRefreshState()
+        LaunchedEffect(pullDistancePx, pullRefreshing) {
+            if (!pullRefreshing) {
+                if (pullDistancePx > 0f) {
+                    webPullState.snapTo((pullDistancePx / pullThresholdPx).coerceIn(0f, 1.5f))
+                } else {
+                    webPullState.animateToHidden()
+                }
+            }
+        }
         LaunchedEffect(pullRefreshing, browser.progress) {
             if (pullRefreshing) {
                 kotlinx.coroutines.delay(350L)
@@ -3760,47 +3792,13 @@ private fun BrowserContent(
                     )
                 }
             }
-            if (canPullToRefresh && (pullDistancePx > 1f || pullRefreshing)) {
-                val progress = if (pullRefreshing) 1f else (pullDistancePx / pullThresholdPx).coerceIn(0f, 1f)
-                val targetY = if (pullRefreshing) pullThresholdPx else pullDistancePx
-                val indicatorOffsetPx = targetY - with(density) { 48.dp.toPx() }
-                val indicatorAlpha = if (pullRefreshing) 1f else (progress * 1.4f).coerceIn(0f, 1f)
-                val indicatorScale = if (pullRefreshing) 1f else (0.65f + 0.35f * progress).coerceIn(0.65f, 1f)
-                Surface(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .zIndex(8f)
-                        .size(40.dp)
-                        .graphicsLayer {
-                            translationY = indicatorOffsetPx
-                            alpha = indicatorAlpha
-                            scaleX = indicatorScale
-                            scaleY = indicatorScale
-                        },
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shadowElevation = 6.dp,
-                    tonalElevation = 3.dp
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        if (pullRefreshing) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(20.dp),
-                                strokeWidth = 2.5.dp,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        } else {
-                            CircularProgressIndicator(
-                                progress = { (progress * 0.8f).coerceIn(0.05f, 0.8f) },
-                                modifier = Modifier
-                                    .size(20.dp)
-                                    .graphicsLayer { rotationZ = progress * 220f },
-                                strokeWidth = 2.5.dp,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-                }
+            if (canPullToRefresh) {
+                @OptIn(ExperimentalMaterial3Api::class)
+                PullToRefreshDefaults.Indicator(
+                    state = webPullState,
+                    isRefreshing = pullRefreshing,
+                    modifier = Modifier.align(Alignment.TopCenter).zIndex(8f)
+                )
             }
             when {
                 media != null && screen == Screen.Browser -> Unit
@@ -4005,7 +4003,10 @@ private fun BrowserContent(
                                 searchLocations = tabs::searchWeatherLocations,
                                 updateWeather = tabs::updateWeather,
                                 refreshWeather = tabs::refreshWeather,
-                                retry = { tabs.openHome(browser) }
+                                retry = { tabs.openHome(browser) },
+                                pullToRefreshEnabled = pullToRefreshEnabled,
+                                reloading = browser.homeReloading,
+                                onReload = { tabs.reload(browser) }
                             )
                         }
                         browser.homeLoading -> Column(

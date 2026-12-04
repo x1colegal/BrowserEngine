@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.12
+
+- Add Material 3 `PullToRefreshBox` to `NativeHomeScreen` when the `pull_to_refresh` server experiment is enabled so pulling down on Home reloads the feed via `tabs.reload(browser)`, dismiss the Home pull spinner as soon as the feed arrives or enters backoff, and block further Home reloads while loading or in backoff.
+- Use Material 3 `PullToRefreshDefaults.Indicator` on web pages so the pull-to-refresh spinner matches the Home screen indicator.
+
 ## 4.11
 
 - Fix the floating text selection toolbar disappearing on zoomed/overflowing pages when `BasicSelectionActionDelegate.onGetContentRect` maps `screenRect` offscreen (e.g. negative `outRect`), by falling back to window-clamped `screenRect` coordinates and deduplicating rapid `onShowActionRequest` invalidations.
