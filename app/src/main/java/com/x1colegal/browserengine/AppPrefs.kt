@@ -5,6 +5,8 @@ import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
 import android.util.Xml
+import org.json.JSONArray
+import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
 import java.io.File
 import java.io.FileInputStream
@@ -25,7 +27,8 @@ internal class AppPrefs private constructor(
     init {
         file.parentFile?.mkdirs()
         if (file.exists()) {
-            loadFromFile(file, CP1252)
+            val migrated = loadFromFile(file, CP1252)
+            if (migrated) persistLocked()
         } else if (legacyFile != null && legacyFile.exists()) {
             loadFromFile(legacyFile, Charsets.UTF_8)
             persistLocked()
@@ -33,7 +36,8 @@ internal class AppPrefs private constructor(
         }
     }
 
-    private fun loadFromFile(source: File, charset: Charset) {
+    private fun loadFromFile(source: File, charset: Charset): Boolean {
+        var migrated = false
         runCatching {
             FileInputStream(source).use { input ->
                 val parser = Xml.newPullParser()
@@ -57,8 +61,24 @@ internal class AppPrefs private constructor(
                                     if (currentSet != null) {
                                         currentSet.add(text)
                                     } else if (inMap && name != null) {
-                                        data[name] = text
+                                        val parsed = tryParseJsonContainer(text)
+                                        if (parsed != null) {
+                                            data[name] = formatJsonContainer(parsed)
+                                            migrated = true
+                                        } else {
+                                            data[name] = text
+                                        }
                                     }
+                                }
+                                "array" -> if (inMap) {
+                                    val name = parser.getAttributeValue(null, "name")
+                                    val arr = readStructuredElement(parser, isObject = false) as JSONArray
+                                    if (name != null) data[name] = arr.toString(2)
+                                }
+                                "object" -> if (inMap) {
+                                    val name = parser.getAttributeValue(null, "name")
+                                    val obj = readStructuredElement(parser, isObject = true) as JSONObject
+                                    if (name != null) data[name] = obj.toString(2)
                                 }
                                 "boolean" -> if (inMap) {
                                     val name = parser.getAttributeValue(null, "name")
@@ -96,6 +116,7 @@ internal class AppPrefs private constructor(
                 }
             }
         }
+        return migrated
     }
 
     private fun persistLocked(): Boolean {
@@ -113,12 +134,17 @@ internal class AppPrefs private constructor(
                 for ((key, value) in data) {
                     when (value) {
                         is String -> {
-                            serializer.text("    ")
-                            serializer.startTag(null, "string")
-                            serializer.attribute(null, "name", key)
-                            serializer.text(value)
-                            serializer.endTag(null, "string")
-                            serializer.text("\n")
+                            val parsed = tryParseJsonContainer(value)
+                            if (parsed != null) {
+                                writeStructuredElement(serializer, key, parsed, indentLevel = 1)
+                            } else {
+                                serializer.text("    ")
+                                serializer.startTag(null, "string")
+                                serializer.attribute(null, "name", key)
+                                serializer.text(value)
+                                serializer.endTag(null, "string")
+                                serializer.text("\n")
+                            }
                         }
                         is Boolean -> {
                             serializer.text("    ")
@@ -234,7 +260,9 @@ internal class AppPrefs private constructor(
         private var clearRequested = false
 
         override fun putString(key: String?, value: String?): SharedPreferences.Editor = apply {
-            if (key != null) pending[key] = value
+            if (key != null) pending[key] = value?.let { v ->
+                tryParseJsonContainer(v)?.let(::formatJsonContainer) ?: v
+            }
         }
 
         override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = apply {
@@ -315,6 +343,119 @@ internal class AppPrefs private constructor(
         private val CP1252: Charset = Charset.forName("windows-1252")
         private val REMOVED = Any()
         private val instances = ConcurrentHashMap<String, AppPrefs>()
+
+        private fun tryParseJsonContainer(value: String): Any? {
+            val trimmed = value.trim()
+            return when {
+                trimmed.startsWith("{") && trimmed.endsWith("}") ->
+                    runCatching { JSONObject(trimmed) }.getOrNull()
+                trimmed.startsWith("[") && trimmed.endsWith("]") ->
+                    runCatching { JSONArray(trimmed) }.getOrNull()
+                else -> null
+            }
+        }
+
+        private fun formatJsonContainer(parsed: Any): String = when (parsed) {
+            is JSONObject -> parsed.toString(2)
+            is JSONArray -> parsed.toString(2)
+            else -> parsed.toString()
+        }
+
+        private fun readStructuredElement(parser: XmlPullParser, isObject: Boolean): Any {
+            val targetObj = if (isObject) JSONObject() else null
+            val targetArr = if (isObject) null else JSONArray()
+            fun putValue(name: String?, value: Any?) {
+                if (isObject) {
+                    if (name != null) targetObj!!.put(name, value ?: JSONObject.NULL)
+                } else {
+                    targetArr!!.put(value ?: JSONObject.NULL)
+                }
+            }
+            var event = parser.next()
+            while (event != XmlPullParser.END_DOCUMENT) {
+                when (event) {
+                    XmlPullParser.START_TAG -> {
+                        val name = parser.getAttributeValue(null, "name")
+                        when (parser.name) {
+                            "object" -> putValue(name, readStructuredElement(parser, isObject = true))
+                            "array" -> putValue(name, readStructuredElement(parser, isObject = false))
+                            "string" -> putValue(name, parser.nextText())
+                            "boolean" -> putValue(name, parser.getAttributeValue(null, "value")?.toBoolean() ?: false)
+                            "int" -> putValue(name, parser.getAttributeValue(null, "value")?.toIntOrNull() ?: 0)
+                            "long" -> putValue(name, parser.getAttributeValue(null, "value")?.toLongOrNull() ?: 0L)
+                            "double" -> putValue(name, parser.getAttributeValue(null, "value")?.toDoubleOrNull() ?: 0.0)
+                            "null" -> putValue(name, JSONObject.NULL)
+                        }
+                    }
+                    XmlPullParser.END_TAG -> {
+                        if ((isObject && parser.name == "object") || (!isObject && parser.name == "array")) {
+                            return targetObj ?: targetArr!!
+                        }
+                    }
+                }
+                event = parser.next()
+            }
+            return targetObj ?: targetArr!!
+        }
+
+        private fun writeStructuredElement(
+            serializer: org.xmlpull.v1.XmlSerializer,
+            name: String?,
+            value: Any?,
+            indentLevel: Int
+        ) {
+            val indent = "    ".repeat(indentLevel)
+            fun openTag(tag: String) {
+                serializer.text(indent)
+                serializer.startTag(null, tag)
+                if (name != null) serializer.attribute(null, "name", name)
+            }
+            fun closeScalar(tag: String, attrValue: String) {
+                openTag(tag)
+                serializer.attribute(null, "value", attrValue)
+                serializer.endTag(null, tag)
+                serializer.text("\n")
+            }
+            when (value) {
+                null, JSONObject.NULL -> {
+                    openTag("null")
+                    serializer.endTag(null, "null")
+                    serializer.text("\n")
+                }
+                is Boolean -> closeScalar("boolean", value.toString())
+                is Int -> closeScalar("int", value.toString())
+                is Long -> closeScalar("long", value.toString())
+                is Double, is Float -> closeScalar("double", value.toString())
+                is JSONObject -> {
+                    openTag("object")
+                    serializer.text("\n")
+                    val keys = value.keys()
+                    while (keys.hasNext()) {
+                        val childKey = keys.next()
+                        writeStructuredElement(serializer, childKey, value.opt(childKey), indentLevel + 1)
+                    }
+                    serializer.text(indent)
+                    serializer.endTag(null, "object")
+                    serializer.text("\n")
+                }
+                is JSONArray -> {
+                    openTag("array")
+                    serializer.text("\n")
+                    for (i in 0 until value.length()) {
+                        writeStructuredElement(serializer, null, value.opt(i), indentLevel + 1)
+                    }
+                    serializer.text(indent)
+                    serializer.endTag(null, "array")
+                    serializer.text("\n")
+                }
+                else -> {
+                    openTag("string")
+                    serializer.text(value.toString())
+                    serializer.endTag(null, "string")
+                    serializer.text("\n")
+                }
+            }
+        }
 
         fun get(context: Context, name: String): SharedPreferences {
             val app = context.applicationContext

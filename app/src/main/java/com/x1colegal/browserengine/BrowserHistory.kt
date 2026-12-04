@@ -357,7 +357,7 @@ internal class BrowserHistory private constructor(private val app: Context) {
                     .put("timestamp", entry.timestamp)
             )
         }
-        prefs.edit().putString("entries", array.toString()).apply()
+        prefs.edit().putString("entries", array.toString(2)).apply()
     }
 
     companion object {

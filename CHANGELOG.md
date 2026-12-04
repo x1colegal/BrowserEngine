@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.0
+
+- Replace JSON strings stored in `AppPrefs` `.xml` files with native structured XML elements (`<array>`, `<object>`, and typed child tags), and automatically migrate any existing JSON-in-string entries on load.
+- Open completed downloads via Android's native `ACTION_VIEW` resolver (with "Just once / Always" and `*/*` fallback when no app matches the inferred MIME type), and declare `REQUEST_INSTALL_PACKAGES` + prompt `ACTION_MANAGE_UNKNOWN_APP_SOURCES` when opening an APK without install permission.
+- Fix the address bar Go button flashing for a frame when navigating without typing (e.g. from history, pinned sites, or links) by comparing `address.text` against `syncedUrl` instead of `displayedUrl` before `LaunchedEffect` syncs the field.
+
 ## 4.12
 
 - Add Material 3 `PullToRefreshBox` to `NativeHomeScreen` when the `pull_to_refresh` server experiment is enabled so pulling down on Home reloads the feed via `tabs.reload(browser)`, dismiss the Home pull spinner as soon as the feed arrives or enters backoff, and block further Home reloads while loading or in backoff.

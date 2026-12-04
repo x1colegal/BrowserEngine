@@ -375,7 +375,7 @@ class MainActivity : ComponentActivity() {
     private fun restartBrowser() {
         val state = AppPrefs.get(this, RESTART_PREFERENCES)
         val urls = JSONArray().apply { browser.tabs.forEach { put(it.displayUrl) } }
-        val saved = state.edit().putString(RESTART_TABS, urls.toString())
+        val saved = state.edit().putString(RESTART_TABS, urls.toString(2))
             .putInt(RESTART_SELECTED_TAB, browser.tabs.indexOf(browser.current)).commit()
         val flagsSaved = experimentPreferences.edit().putBoolean(ServerExperiments.PROMPTED, true).commit()
         if (!saved || !flagsSaved) {
@@ -3137,7 +3137,9 @@ private fun BrowserContent(
     val media = browser.media
     val address = rememberTextFieldState(displayedUrl)
     val addressScroll = rememberScrollState()
+    var syncedUrl by remember { mutableStateOf(displayedUrl) }
     LaunchedEffect(browser, displayedUrl) {
+        syncedUrl = displayedUrl
         if (address.text.toString() != displayedUrl) {
             address.edit {
                 replace(0, length, displayedUrl)
@@ -3406,7 +3408,7 @@ private fun BrowserContent(
                         }
                     )
                     val pullToRefreshEnabled = ServerExperiment.PULL_TO_REFRESH.key in activeExperiments
-                    val edited = address.text.toString() != displayedUrl
+                    val edited = address.text.toString() != syncedUrl
                     if (pullToRefreshEnabled && !edited) {
                         NavigationIcon(
                             if (ServerExperiment.CONNECTION_INFO_ICON.key in activeExperiments) Icons.Default.Info

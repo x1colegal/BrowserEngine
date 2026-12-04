@@ -121,7 +121,7 @@ internal object PasswordManager {
                     .put("password", item.password)
             )
         }
-        AppPrefs.get(context, "saved_logins").edit().putString("items", array.toString()).apply()
+        AppPrefs.get(context, "saved_logins").edit().putString("items", array.toString(2)).apply()
     }
 }
 

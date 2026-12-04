@@ -1611,5 +1611,5 @@ private fun savePinnedSites(context: Context, sites: List<Pair<String, String>>)
     for ((url, name) in sites) {
         array.put(JSONObject().put("url", url).put("name", name))
     }
-    AppPrefs.get(context, "pinned_sites").edit().putString("items", array.toString()).apply()
+    AppPrefs.get(context, "pinned_sites").edit().putString("items", array.toString(2)).apply()
 }

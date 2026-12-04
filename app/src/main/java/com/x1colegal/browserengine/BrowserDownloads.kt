@@ -13,6 +13,8 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.provider.Settings
+import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.compose.runtime.mutableStateListOf
 import androidx.core.content.ContextCompat
@@ -323,14 +325,58 @@ internal class BrowserDownloads private constructor(private val app: Context) {
             Toast.makeText(context, "Downloaded file not found", Toast.LENGTH_SHORT).show()
             return
         }
-        try {
-            context.startActivity(
-                Intent(Intent.ACTION_VIEW).setDataAndType(uri, entry.mime)
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val mime = resolveOpenMime(entry)
+        val isApk = mime.equals("application/vnd.android.package-archive", ignoreCase = true) ||
+            entry.name.endsWith(".apk", ignoreCase = true)
+        if (isApk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+            val settingsIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
             )
+            if (context !is android.app.Activity) {
+                settingsIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            Toast.makeText(context, "Allow installing unknown apps to open APKs", Toast.LENGTH_SHORT).show()
+            runCatching { context.startActivity(settingsIntent) }
+            return
+        }
+        val viewIntent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, mime)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (context !is android.app.Activity) {
+            viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            context.startActivity(viewIntent)
         } catch (_: ActivityNotFoundException) {
+            if (mime != "*/*") {
+                try {
+                    val fallback = Intent(Intent.ACTION_VIEW)
+                        .setDataAndType(uri, "*/*")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    if (context !is android.app.Activity) {
+                        fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(fallback)
+                    return
+                } catch (_: ActivityNotFoundException) {
+                }
+            }
             Toast.makeText(context, "No app can open this file", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    private fun resolveOpenMime(entry: BrowserDownload): String {
+        val raw = entry.mime.trim()
+        val isGeneric = raw.isEmpty() ||
+            raw.equals("application/octet-stream", ignoreCase = true) ||
+            raw.equals("binary/octet-stream", ignoreCase = true)
+        if (!isGeneric) return raw
+        val ext = entry.name.substringAfterLast('.', "").lowercase()
+        if (ext.isNotEmpty()) {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { return it }
+        }
+        return "*/*"
     }
 
     fun cancelAndDelete(entry: BrowserDownload) {
@@ -432,7 +478,7 @@ internal class BrowserDownloads private constructor(private val app: Context) {
                     .put("totalBytes", entry.totalBytes)
             )
         }
-        prefs.edit().putString("entries", array.toString()).apply()
+        prefs.edit().putString("entries", array.toString(2)).apply()
     }
 
     companion object {
