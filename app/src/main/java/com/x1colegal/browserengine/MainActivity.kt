@@ -1206,13 +1206,13 @@ private class BrowserGeckoView(context: Context) : GeckoView(context) {
                     val pullDy = event.y - pullStartY
                     val pullDx = event.x - pullStartX
                     if (!pullActive) {
-                        val activationSlop = touchSlop * 3f
+                        val activationSlop = touchSlop * 4f
                         val elapsed = event.eventTime - pullStartTime
                         if (elapsed > 420L) {
                             pullTracking = false
                         } else if (pullDy < -touchSlop || abs(pullDx) > touchSlop * 2f) {
                             pullTracking = false
-                        } else if (elapsed >= 40L && pullDy > activationSlop && pullDy > abs(pullDx) * 2.0f) {
+                        } else if (elapsed >= 40L && pullDy > activationSlop && pullDy > abs(pullDx) * 2.5f) {
                             if (!isAtTop) {
                                 pullTracking = false
                             } else {
@@ -1225,7 +1225,7 @@ private class BrowserGeckoView(context: Context) : GeckoView(context) {
                         }
                     }
                     if (pullActive) {
-                        currentPullPx = ((pullDy - touchSlop * 3f).coerceAtLeast(0f)) * 0.5f
+                        currentPullPx = ((pullDy - touchSlop * 4f).coerceAtLeast(0f)) * 0.5f
                         onPullProgress?.invoke(currentPullPx)
                         return true
                     }
@@ -1954,8 +1954,8 @@ private class BrowserSession(
 
         session.scrollDelegate = object : GeckoSession.ScrollDelegate {
             override fun onScrollChanged(session: GeckoSession, scrollX: Int, scrollY: Int) {
-                if (session === this@BrowserSession.session) {
-                    atTop = scrollY <= 2
+                if (session === this@BrowserSession.session && scrollY > 2) {
+                    atTop = false
                 }
             }
         }
@@ -2605,7 +2605,6 @@ private class BrowserSession(
     fun reload() = reload(bypassCache = false)
 
     fun reload(bypassCache: Boolean) {
-        if (syncDesktopMode()) return
         if (media != null) {
             PipSessionHost.stopExoForTab(id)
             mediaReload++
@@ -3563,8 +3562,8 @@ private fun BrowserContent(
         val canPullToRefresh = pullToRefreshEnabled && screen == Screen.Browser &&
             !browser.nativeHome && media == null && browser.url.isNotEmpty() &&
             !browser.fullscreen && !inPip && !browser.hasTextSelection && tabs.canReload(browser)
-        val pullThresholdPx = with(density) { 96.dp.toPx() }
-        val pullMaxOffsetPx = with(density) { 120.dp.toPx() }
+        val pullThresholdPx = with(density) { 112.dp.toPx() }
+        val pullMaxOffsetPx = with(density) { 136.dp.toPx() }
         var pullDistancePx by remember(browser.session) { mutableFloatStateOf(0f) }
         var pullRefreshing by remember(browser.session) { mutableStateOf(false) }
         @OptIn(ExperimentalMaterial3Api::class)

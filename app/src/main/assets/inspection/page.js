@@ -174,8 +174,6 @@
     const target = e.target === document ? document.scrollingElement : e.target;
     if (target && (target.scrollTop || 0) > 1) {
       sendPullState(false);
-    } else if ((window.scrollY || window.pageYOffset || 0) <= 1) {
-      sendPullState(true);
     }
   }, { capture: true, passive: true });
 })();

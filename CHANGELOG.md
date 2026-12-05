@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.3
+
+- Fix `reload()` unexpectedly reverting Desktop Mode back to Mobile when a site redirected to another host by removing `syncDesktopMode()` from `reload()`.
+- Prevent `ScrollDelegate.onScrollChanged` and JS `scroll` listeners from resetting `atTop = true` while nested containers are scrolled, and tighten `BrowserGeckoView` pull-to-refresh activation (`4x touchSlop`, `2.5x` vertical ratio, `112.dp` threshold).
+
 ## 5.2
 
 - Fix `PipActivity` staying stopped in the background without cleaning up when exiting PiP via Recents, and sync/clear stale PiP state in `MainActivity.onResume()` when no PiP window is active.
