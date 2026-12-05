@@ -402,6 +402,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (Build.VERSION.SDK_INT >= 24 && pictureInPicture != isInPictureInPictureMode) {
+            pictureInPicture = isInPictureInPictureMode
+        }
+        val pipAct = PipSessionHost.activeActivity?.get()
+        val pipWindowAlive = pipAct != null && !pipAct.isFinishing && !pipAct.isDestroyed &&
+            (Build.VERSION.SDK_INT < 24 || pipAct.isInPictureInPictureMode || PipSessionHost.inPipMode)
+        if (!pipWindowAlive) {
+            browser.tabs.forEach { tab ->
+                if (tab.pipSession != null || tab.pendingClonedPip) {
+                    tab.exitClonedPip()
+                }
+            }
+        }
+    }
+
     override fun onPause() {
         browser.current?.captureThumbnail()
         super.onPause()

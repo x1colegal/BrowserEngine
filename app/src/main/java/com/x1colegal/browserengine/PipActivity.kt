@@ -40,6 +40,8 @@ internal object PipSessionHost {
     var onWebPipEntered: (() -> Unit)? = null
     var onExoClosed: ((Long, Boolean) -> Unit)? = null
     var closePip: (() -> Unit)? = null
+    var activeActivity: java.lang.ref.WeakReference<PipActivity>? = null
+    var inPipMode: Boolean = false
 
     fun stopExoForTab(tabId: Long) {
         if (exoTabId != tabId) return
@@ -109,6 +111,8 @@ class PipActivity : Activity() {
             return
         }
         ownsPip = true
+        PipSessionHost.activeActivity = java.lang.ref.WeakReference(this)
+        PipSessionHost.inPipMode = false
 
         if (url != null) {
             val mime = intent.getStringExtra("mime")?.takeIf { it.isNotBlank() }
@@ -310,6 +314,7 @@ class PipActivity : Activity() {
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration?) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        PipSessionHost.inPipMode = isInPictureInPictureMode
         if (isInPictureInPictureMode) {
             if (attachedSession != null && PipSessionHost.session === attachedSession) {
                 PipSessionHost.onWebPipEntered?.invoke()
@@ -342,7 +347,8 @@ class PipActivity : Activity() {
     override fun onStop() {
         isStoppedState = true
         super.onStop()
-        if (Build.VERSION.SDK_INT >= 24 && !isInPictureInPictureMode && !isChangingConfigurations && !isFinishing && !returnOnResume) {
+        if (Build.VERSION.SDK_INT >= 24 && !isInPictureInPictureMode && !isChangingConfigurations && !isFinishing) {
+            returnOnResume = false
             closedByUser = true
             finishAndRemoveTask()
         }
@@ -369,6 +375,10 @@ class PipActivity : Activity() {
         PipSessionHost.onWebPipEntered = null
         PipSessionHost.onExoClosed = null
         PipSessionHost.closePip = null
+        PipSessionHost.inPipMode = false
+        if (PipSessionHost.activeActivity?.get() === this) {
+            PipSessionHost.activeActivity = null
+        }
         attachedSession?.let { s ->
             geckoView?.releaseSession()
             if (wasHostingSession) {

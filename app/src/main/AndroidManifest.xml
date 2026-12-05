@@ -53,12 +53,12 @@
             android:supportsPictureInPicture="true"
             android:taskAffinity="${applicationId}.pip"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
-            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation" />
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|uiMode|density|fontScale|keyboard|keyboardHidden" />
         <activity android:name=".MainActivity" android:exported="true"
             android:launchMode="singleTask"
             android:supportsPictureInPicture="true"
             android:windowSoftInputMode="stateAlwaysHidden|adjustResize"
-            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation">
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|uiMode|density|fontScale|keyboard|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

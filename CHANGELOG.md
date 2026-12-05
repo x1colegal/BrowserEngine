@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.2
+
+- Fix `PipActivity` staying stopped in the background without cleaning up when exiting PiP via Recents, and sync/clear stale PiP state in `MainActivity.onResume()` when no PiP window is active.
+- Prevent unexpected Activity recreation/reloads during PiP and Recents transitions by adding `uiMode|density|fontScale|keyboard|keyboardHidden` to `configChanges` (while still allowing pull-to-refresh when the site tab is open in the foreground, closing any active PiP on reload).
+
 ## 5.1
 
 - Harden web pull-to-refresh against accidental reloads while scrolling or interacting with pages (wait for JS `touchstart` `pull_state` before activating, require a stricter vertical pull threshold, and lock out horizontal/upward gestures).
