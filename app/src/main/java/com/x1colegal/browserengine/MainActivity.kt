@@ -1486,7 +1486,7 @@ private class BrowserSession(
     private val runtime: GeckoRuntime,
     private val preferences: SharedPreferences,
     restore: String,
-    popup: Boolean,
+    val popup: Boolean,
     val openedFromTabId: Long? = null,
     private val downloads: BrowserDownloads,
     private val history: BrowserHistory,
@@ -1503,7 +1503,7 @@ private class BrowserSession(
         private set
     var title by mutableStateOf("")
         private set
-    var progress by mutableIntStateOf(100)
+    var progress by mutableIntStateOf(if (popup) 0 else 100)
         private set
     private var pageLoading = false
     var findDocument by mutableIntStateOf(0)
@@ -4683,7 +4683,7 @@ private fun BrowserContent(
                             CircularProgressIndicator()
                             Text("Loading")
                         }
-                        browser.url.isEmpty() -> {
+                        !browser.popup && browser.url.isEmpty() && homePresentation(activeExperiments) == HomePresentation.Basic -> {
                             val appear = remember(browser.id) { MutableTransitionState(false).apply { targetState = true } }
                             AnimatedVisibility(
                                 visibleState = appear, modifier = Modifier.align(Alignment.Center),
@@ -4735,7 +4735,7 @@ private fun BrowserContent(
                     PageProgressBar(
                         browser = browser,
                         visible = screen == Screen.Browser && !inPip && !webFullscreen &&
-                            !browser.homeLoading && browser.url.isNotEmpty()
+                            !browser.homeLoading && (browser.url.isNotEmpty() || browser.popup)
                     )
                     @OptIn(ExperimentalMaterial3Api::class)
                     SnackbarHost(

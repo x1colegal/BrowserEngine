@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.10
+
+- Prevent the basic/legacy start screen (`Old Home`) from flashing when opening popup/`target="_blank"` links before `onPageStart` fires.
+
 ## 5.9
 
 - Read `BrowserEngine/<version>` in `User-Agent` from `AndroidManifest.xml` (`manifestVersionName`) instead of `BuildConfig.VERSION_NAME`, and report the real `Build.VERSION.RELEASE` Android version in the `User-Agent` instead of spoofing Android 17.
