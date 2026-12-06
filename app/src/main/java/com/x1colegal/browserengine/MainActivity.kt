@@ -270,6 +270,7 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             handleExternalIntent(intent)
         }
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         applyStatusBarTheme(browser.dark)
         setContent {
             val dark = browser.dark
@@ -724,7 +725,7 @@ internal object BrowserRuntime {
         http3Enabled = preferences.getBoolean(HTTP3_ENABLED, false)
         enabledCiphers = readEnabledCiphers(preferences)
         val defaults = app.assets.open("geckoview.yaml").bufferedReader().use { it.readText() }
-        config.writeText(buildString {
+        val targetYaml = buildString {
             appendLine(defaults.trimEnd())
             appendLine("  network.http.http2.enabled: $http2Enabled")
             appendLine("  network.http.http3.enable: $http3Enabled")
@@ -740,7 +741,10 @@ internal object BrowserRuntime {
             if (enabledCiphers.none { !it.tls13 }) {
                 appendLine("  security.tls.version.min: 4")
             }
-        })
+        }
+        if (!config.isFile || runCatching { config.readText() }.getOrNull() != targetYaml) {
+            config.writeText(targetYaml)
+        }
         val settings = GeckoRuntimeSettings.Builder()
             .configFilePath(config.absolutePath)
             .contentBlocking(ContentBlocking.Settings.Builder()
@@ -2386,13 +2390,23 @@ private class BrowserSession(
             view.capturePixels().accept({ bmp ->
                 if (bmp != null && bmp.width > 0 && bmp.height > 0) {
                     val maxW = 480
-                    thumbnail = if (bmp.width > maxW) {
-                        val h = (bmp.height * (maxW.toFloat() / bmp.width)).toInt().coerceAtLeast(1)
-                        Bitmap.createScaledBitmap(bmp, maxW, h, true).also { if (it !== bmp) bmp.recycle() }
-                    } else bmp
+                    if (bmp.width > maxW) {
+                        thumbnailExecutor.execute {
+                            val h = (bmp.height * (maxW.toFloat() / bmp.width)).toInt().coerceAtLeast(1)
+                            val scaled = Bitmap.createScaledBitmap(bmp, maxW, h, true)
+                            if (scaled !== bmp) bmp.recycle()
+                            pageFrameHandler.post { thumbnail = scaled }
+                        }
+                    } else {
+                        thumbnail = bmp
+                    }
                 }
             }, {})
         }
+    }
+
+    private companion object {
+        private val thumbnailExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     }
 
     fun close() {
@@ -3217,10 +3231,9 @@ private fun BrowserContent(
     val keyboardController = LocalSoftwareKeyboardController.current
     val initialContentFocus = remember { FocusRequester() }
     val density = LocalDensity.current
-    val imeBottomPx = WindowInsets.ime.getBottom(density)
-    val navBottomPx = WindowInsets.navigationBars.getBottom(density)
-    val imeNetBottomPx = (imeBottomPx - navBottomPx).coerceAtLeast(0)
-    val imeVisible = imeBottomPx > 0
+    val imeInsets = WindowInsets.ime
+    val navInsets = WindowInsets.navigationBars
+    val imeVisible by remember(density) { derivedStateOf { imeInsets.getBottom(density) > 0 } }
     var wasImeVisible by remember { mutableStateOf(false) }
     LaunchedEffect(imeVisible) {
         if (wasImeVisible && !imeVisible && addressFocused) {
@@ -3608,19 +3621,9 @@ private fun BrowserContent(
             !browser.fullscreen && !inPip && !browser.hasTextSelection && tabs.canReload(browser)
         val pullThresholdPx = with(density) { 64.dp.toPx() }
         val pullMaxOffsetPx = with(density) { 96.dp.toPx() }
-        var pullDistancePx by remember(browser.session) { mutableFloatStateOf(0f) }
         var pullRefreshing by remember(browser.session) { mutableStateOf(false) }
         @OptIn(ExperimentalMaterial3Api::class)
         val webPullState = rememberPullToRefreshState()
-        LaunchedEffect(pullDistancePx, pullRefreshing) {
-            if (!pullRefreshing) {
-                if (pullDistancePx > 0f) {
-                    webPullState.snapTo((pullDistancePx / pullThresholdPx).coerceIn(0f, 1.5f))
-                } else {
-                    webPullState.animateToHidden()
-                }
-            }
-        }
         LaunchedEffect(pullRefreshing, browser.progress) {
             if (pullRefreshing) {
                 kotlinx.coroutines.delay(350L)
@@ -3632,21 +3635,11 @@ private fun BrowserContent(
         )
         val resizeForIme = screen != Screen.Browser || browser.nativeHome || media != null
         var geckoHeightPx by remember { mutableStateOf(0) }
-        val focusedBottomRatio = browser.focusedInputBottomRatio
-        val panY = if (!resizeForIme && imeNetBottomPx > 0 && geckoHeightPx > 0 && focusedBottomRatio != null) {
-            val focusedBottomPx = focusedBottomRatio * geckoHeightPx
-            val visibleBottomPx = (geckoHeightPx - imeNetBottomPx - with(density) { 12.dp.toPx() }).coerceAtLeast(0f)
-            (focusedBottomPx - visibleBottomPx).coerceIn(0f, imeNetBottomPx.toFloat())
-        } else {
-            0f
-        }
+        val panPadPx = with(density) { 12.dp.toPx() }
         Box(
             Modifier.fillMaxSize()
                 .padding(padding)
-                .windowInsetsPadding(
-                    if (resizeForIme) WindowInsets.ime.union(WindowInsets.navigationBars)
-                    else WindowInsets.navigationBars
-                )
+                .windowInsetsPadding(WindowInsets.navigationBars)
                 .clipToBounds()
                 .onSizeChanged { geckoHeightPx = it.height }
                 .pointerInput(addressFocused, imeVisible) {
@@ -3678,7 +3671,15 @@ private fun BrowserContent(
                 }
             } else if (media == null) {
                 key(browser.session) {
-                    AndroidView(
+                    var attachGeckoView by remember(browser.session) {
+                        mutableStateOf(!browser.nativeHome || browser.url.isNotEmpty())
+                    }
+                    LaunchedEffect(browser.session, browser.nativeHome, browser.url) {
+                        if (!browser.nativeHome || browser.url.isNotEmpty()) {
+                            attachGeckoView = true
+                        }
+                    }
+                    if (attachGeckoView) AndroidView(
                         factory = { context ->
                             val attachedSession = browser.session
                             BrowserGeckoView(context).apply {
@@ -3829,7 +3830,15 @@ private fun BrowserContent(
                                 doOnAttach { post { browser.onWebViewAttached(attachedSession, this) } }
                             }
                         },
-                        modifier = Modifier.fillMaxSize().graphicsLayer { translationY = -panY },
+                        modifier = Modifier.fillMaxSize().graphicsLayer {
+                            val focusedBottomRatio = browser.focusedInputBottomRatio
+                            val imeNetBottomPx = (imeInsets.getBottom(density) - navInsets.getBottom(density)).coerceAtLeast(0)
+                            translationY = if (!resizeForIme && imeNetBottomPx > 0 && geckoHeightPx > 0 && focusedBottomRatio != null) {
+                                val focusedBottomPx = focusedBottomRatio * geckoHeightPx
+                                val visibleBottomPx = (geckoHeightPx - imeNetBottomPx - panPadPx).coerceAtLeast(0f)
+                                -(focusedBottomPx - visibleBottomPx).coerceIn(0f, imeNetBottomPx.toFloat())
+                            } else 0f
+                        },
                         onRelease = {
                             browser.detachWebView(it)
                             it.releaseSession()
@@ -3843,12 +3852,18 @@ private fun BrowserContent(
                             it.isAtTop = browser.atTop
                             it.isRefreshing = pullRefreshing
                             it.pullTriggerThresholdPx = pullThresholdPx
-                            it.onPullProgress = { px -> pullDistancePx = px.coerceIn(0f, pullMaxOffsetPx) }
+                            it.onPullProgress = { px ->
+                                val clamped = px.coerceIn(0f, pullMaxOffsetPx)
+                                if (!pullRefreshing) {
+                                    uiScope.launch { webPullState.snapTo((clamped / pullThresholdPx).coerceIn(0f, 1.5f)) }
+                                }
+                            }
                             it.onPullRelease = { triggered ->
-                                pullDistancePx = 0f
                                 if (triggered && canPullToRefresh) {
                                     pullRefreshing = true
                                     tabs.reload(browser)
+                                } else {
+                                    uiScope.launch { webPullState.animateToHidden() }
                                 }
                             }
                         }
@@ -4163,44 +4178,68 @@ private fun BrowserContent(
                 }
             }
             val typed = address.text.toString().trim()
-            if (addressFocused && screen == Screen.Browser && !inPip) {
-                val matches = if (typed.isEmpty() || typed == displayedUrl) {
-                    tabs.history.entries.take(6)
+            val matches = if (addressFocused && screen == Screen.Browser && !inPip) {
+                if (typed.isEmpty() || typed == displayedUrl) {
+                    tabs.history.entries.toList()
                 } else {
                     tabs.history.entries.filter {
                         it.title.contains(typed, ignoreCase = true) || it.url.contains(typed, ignoreCase = true)
                     }.take(6)
                 }
-                if (matches.isNotEmpty()) {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter).zIndex(10f).windowInsetsPadding(WindowInsets.ime),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        tonalElevation = 6.dp,
-                        shadowElevation = 6.dp
-                    ) {
-                        Column(Modifier.verticalScroll(rememberScrollState())) {
-                            matches.forEach { item ->
-                                val favicon = if (item.type == HistoryType.SITE) tabs.history.iconFor(item.url) else null
-                                ListItem(
-                                    headlineContent = { Text(item.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                    supportingContent = { Text(item.url, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                    leadingContent = {
-                                        when {
-                                            item.type == HistoryType.SEARCH -> Icon(Icons.Default.Search, contentDescription = null)
-                                            favicon != null -> Image(
-                                                bitmap = favicon,
-                                                contentDescription = null,
-                                                contentScale = ContentScale.Crop,
-                                                modifier = Modifier.size(24.dp).clip(MaterialTheme.shapes.extraSmall)
-                                            )
-                                            else -> Icon(Icons.Default.Public, contentDescription = null)
-                                        }
-                                    },
-                                    modifier = Modifier.clickable {
+            } else emptyList()
+            var lastVisibleMatches by remember { mutableStateOf<List<HistoryEntry>>(emptyList()) }
+            if (matches.isNotEmpty()) lastVisibleMatches = matches
+            AnimatedVisibility(
+                visible = matches.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter).zIndex(10f).windowInsetsPadding(WindowInsets.ime),
+                enter = fadeIn(tween(150)) + androidx.compose.animation.expandVertically(tween(180), expandFrom = Alignment.Top),
+                exit = fadeOut(tween(130)) + androidx.compose.animation.shrinkVertically(tween(150), shrinkTowards = Alignment.Top)
+            ) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    tonalElevation = 6.dp,
+                    shadowElevation = 6.dp
+                ) {
+                    LazyColumn {
+                        items(lastVisibleMatches, key = { it.id }, contentType = { it.type }) { item ->
+                            val favicon = if (item.type == HistoryType.SITE) tabs.history.iconFor(item.url) else null
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
                                         focus.clearFocus()
                                         browser.navigate(item.url)
                                     }
-                                )
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                when {
+                                    item.type == HistoryType.SEARCH -> Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(24.dp))
+                                    favicon != null -> Image(
+                                        bitmap = favicon,
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.size(24.dp).clip(MaterialTheme.shapes.extraSmall)
+                                    )
+                                    else -> Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(24.dp))
+                                }
+                                Spacer(Modifier.width(16.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        item.title,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.bodyLarge
+                                    )
+                                    Text(
+                                        item.url,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                         }
                     }
@@ -4331,7 +4370,11 @@ private fun BrowserContent(
             Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .graphicsLayer {
+                    val imeBottom = (imeInsets.getBottom(density) - navInsets.getBottom(density)).coerceAtLeast(0)
+                    translationY = -imeBottom.toFloat()
+                }
         ) {
             LoginSuggestionBar(
                 suggestions = PasswordManager.activeSuggestions,
@@ -4471,9 +4514,10 @@ private fun TabList(
                                     .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                                 contentAlignment = Alignment.Center
                             ) {
-                                if (thumb != null) {
+                                val thumbBitmap = remember(thumb) { thumb?.asImageBitmap() }
+                                if (thumbBitmap != null) {
                                     Image(
-                                        bitmap = thumb.asImageBitmap(),
+                                        bitmap = thumbBitmap,
                                         contentDescription = title,
                                         contentScale = ContentScale.Crop,
                                         alignment = Alignment.TopCenter,
@@ -5064,30 +5108,45 @@ private fun HistoryList(history: BrowserHistory, onOpen: (String) -> Unit) {
             TextButton(onClick = history::clear) { Text("Clear history") }
         }
         LazyColumn(Modifier.fillMaxSize()) {
-            items(history.entries, key = { it.id }) { item ->
+            items(history.entries, key = { it.id }, contentType = { it.type }) { item ->
                 val favicon = if (item.type == HistoryType.SITE) history.iconFor(item.url) else null
-                ListItem(
-                    headlineContent = { Text(item.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    supportingContent = { Text(item.url, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    leadingContent = {
-                        when {
-                            item.type == HistoryType.SEARCH -> Icon(Icons.Default.Search, contentDescription = null)
-                            favicon != null -> Image(
-                                bitmap = favicon,
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.size(24.dp).clip(MaterialTheme.shapes.extraSmall)
-                            )
-                            else -> Icon(Icons.Default.Public, contentDescription = null)
-                        }
-                    },
-                    trailingContent = {
-                        IconButton(onClick = { history.remove(item.id) }) {
-                            Icon(Icons.Default.Close, contentDescription = "Remove")
-                        }
-                    },
-                    modifier = Modifier.clickable { onOpen(item.url) }
-                )
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpen(item.url) }
+                        .padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    when {
+                        item.type == HistoryType.SEARCH -> Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(24.dp))
+                        favicon != null -> Image(
+                            bitmap = favicon,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.size(24.dp).clip(MaterialTheme.shapes.extraSmall)
+                        )
+                        else -> Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(24.dp))
+                    }
+                    Spacer(Modifier.width(16.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            item.title,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodyLarge
+                        )
+                        Text(
+                            item.url,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IconButton(onClick = { history.remove(item.id) }) {
+                        Icon(Icons.Default.Close, contentDescription = "Remove")
+                    }
+                }
             }
         }
     }

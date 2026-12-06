@@ -45,27 +45,39 @@ internal class BrowserHistory private constructor(private val app: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val memoryCache = LruCache<String, ImageBitmap>(64)
     private val iconRequests = mutableSetOf<String>()
+    private val diskIconLookups = mutableSetOf<String>()
     private val unavailableIcons = LruCache<String, Boolean>(64)
     private var iconGeneration = 0
     val entries = mutableStateListOf<HistoryEntry>()
     val icons = mutableStateMapOf<String, ImageBitmap>()
     private val suppressedDownloadUrls = mutableMapOf<String, Long>()
 
+    private var clearedBeforeLoad = false
+
     init {
-        val records = runCatching { JSONArray(prefs.getString("entries", "[]")) }.getOrElse { JSONArray() }
-        repeat(records.length()) { index ->
-            val item = records.optJSONObject(index) ?: return@repeat
-            val id = item.optString("id").takeIf { it.isNotBlank() } ?: return@repeat
-            val type = runCatching { HistoryType.valueOf(item.optString("type")) }.getOrDefault(HistoryType.SITE)
-            val url = item.optString("url").takeIf { it.isNotBlank() } ?: return@repeat
-            val savedHost = item.optString("host")
-            val host = if (type == HistoryType.SITE) url.toHttpUriOrNull()?.httpHost?.lowercase() ?: savedHost
-                else savedHost
-            val title = item.optString("title").ifBlank { url }.let {
-                if (it == savedHost && host != savedHost) host else it
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                val records = runCatching { JSONArray(prefs.getString("entries", "[]")) }.getOrElse { JSONArray() }
+                buildList(records.length()) {
+                    repeat(records.length()) { index ->
+                        val item = records.optJSONObject(index) ?: return@repeat
+                        val id = item.optString("id").takeIf { it.isNotBlank() } ?: return@repeat
+                        val type = runCatching { HistoryType.valueOf(item.optString("type")) }.getOrDefault(HistoryType.SITE)
+                        val url = item.optString("url").takeIf { it.isNotBlank() } ?: return@repeat
+                        val savedHost = item.optString("host")
+                        val host = if (type == HistoryType.SITE) url.toHttpUriOrNull()?.httpHost?.lowercase() ?: savedHost
+                        else savedHost
+                        val title = item.optString("title").ifBlank { url }.let {
+                            if (it == savedHost && host != savedHost) host else it
+                        }
+                        val timestamp = item.optLong("timestamp", 0L)
+                        add(HistoryEntry(id, type, title, url, host, timestamp))
+                    }
+                }
             }
-            val timestamp = item.optLong("timestamp", 0L)
-            entries.add(HistoryEntry(id, type, title, url, host, timestamp))
+            if (!clearedBeforeLoad) {
+                entries.addAll(loaded)
+            }
         }
     }
 
@@ -124,10 +136,11 @@ internal class BrowserHistory private constructor(private val app: Context) {
             icons[origin] = it
             return it
         }
-        val file = faviconFile(origin)
-        if (file.isFile) {
+        if (diskIconLookups.add(origin)) {
+            val file = faviconFile(origin)
             scope.launch {
                 val bmp = withContext(Dispatchers.IO) {
+                    if (!file.isFile) return@withContext null
                     runCatching { BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap() }.getOrNull()
                 }
                 if (bmp != null) {
@@ -321,6 +334,7 @@ internal class BrowserHistory private constructor(private val app: Context) {
     }
 
     fun clear() {
+        clearedBeforeLoad = true
         entries.clear()
         iconGeneration++
         save()

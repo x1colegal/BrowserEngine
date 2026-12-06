@@ -66,29 +66,37 @@ internal class BrowserDownloads private constructor(private val app: Context) {
     var onDownloadFinished: (() -> Unit)? = null
 
     init {
-        val records = runCatching { JSONArray(prefs.getString("entries", "[]")) }.getOrElse { JSONArray() }
-        repeat(records.length()) { index ->
-            val item = records.optJSONObject(index) ?: return@repeat
-            val id = item.optString("id")
-            if (!id.matches(Regex("[a-f0-9-]{36}"))) return@repeat
-            val state = runCatching { DownloadState.valueOf(item.optString("state")) }
-                .getOrDefault(DownloadState.INTERRUPTED)
-            val name = cleanName(item.optString("name"))
-            val contentUri = item.optString("contentUri").takeIf { it.isNotBlank() }
-            val filePath = item.optString("filePath").takeIf { it.isNotBlank() }
-            val previous = BrowserDownload(
-                id = id,
-                name = name,
-                mime = item.optString("mime", "application/octet-stream"),
-                state = if (state == DownloadState.DOWNLOADING) DownloadState.INTERRUPTED else state,
-                contentUri = contentUri,
-                filePath = filePath,
-                bytesDownloaded = item.optLong("bytesDownloaded", 0L),
-                totalBytes = item.optLong("totalBytes", -1L)
-            )
-            entries.add(previous)
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                val records = runCatching { JSONArray(prefs.getString("entries", "[]")) }.getOrElse { JSONArray() }
+                buildList(records.length()) {
+                    repeat(records.length()) { index ->
+                        val item = records.optJSONObject(index) ?: return@repeat
+                        val id = item.optString("id")
+                        if (!id.matches(Regex("[a-f0-9-]{36}"))) return@repeat
+                        val state = runCatching { DownloadState.valueOf(item.optString("state")) }
+                            .getOrDefault(DownloadState.INTERRUPTED)
+                        val name = cleanName(item.optString("name"))
+                        val contentUri = item.optString("contentUri").takeIf { it.isNotBlank() }
+                        val filePath = item.optString("filePath").takeIf { it.isNotBlank() }
+                        add(
+                            BrowserDownload(
+                                id = id,
+                                name = name,
+                                mime = item.optString("mime", "application/octet-stream"),
+                                state = if (state == DownloadState.DOWNLOADING) DownloadState.INTERRUPTED else state,
+                                contentUri = contentUri,
+                                filePath = filePath,
+                                bytesDownloaded = item.optLong("bytesDownloaded", 0L),
+                                totalBytes = item.optLong("totalBytes", -1L)
+                            )
+                        )
+                    }
+                }
+            }
+            entries.addAll(loaded)
+            if (loaded.any { it.state == DownloadState.INTERRUPTED }) save()
         }
-        save()
     }
 
     private fun withStoragePermission(onGranted: () -> Unit, onDenied: () -> Unit = {}) {

@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.5
+
+- Fix UI-thread jank and keyboard animation stutters: enable `WindowCompat.setDecorFitsSystemWindows(window, false)`, remove per-frame `WindowInsets.ime` / `.imePadding()` layout resizing on `BrowserContent`, `NativeHomeScreen`, and the address-bar dropdown (keeping `WindowInsets.ime` on the dropdown so there is no gap above the keyboard), move `LoginSuggestionBar` IME offset to `Modifier.graphicsLayer`, read `WindowInsets.ime` via `derivedStateOf` for `imeVisible` and compute `panY` inside `Modifier.graphicsLayer`, drive pull-to-refresh directly on `PullToRefreshState` without recomposing `BrowserContent`, defer `AndroidView(BrowserGeckoView)` attachment while on `nativeHome`, move `BrowserHistory`/`BrowserDownloads`/`loadPinnedSites` JSON init, `SiteFavicon` border pixel inspection, `captureThumbnail()` bitmap scaling, `BrowserHistory.iconFor()` disk checks, and `AppPrefs.Editor.apply()` XML persistence off the main thread, replace `HistoryList` `ListItem` with a lightweight row, cache `TabList` thumbnail `ImageBitmap`s, bump `compose-bom` to `2025.05.00`, and skip redundant `geckoview.yaml` writes on startup.
+- Show all history entries in the address-bar dropdown when nothing is typed (backed by `LazyColumn`), and animate opening and closing the dropdown with `AnimatedVisibility`.
+
 ## 5.4
 
 - Match Chrome Android's pull-to-refresh rules and sensitivity (`64.dp` trigger threshold, `0.5f` drag rate, `1.5x touchSlop`), suppressing pull-to-refresh when `touchstart`/`touchmove` calls `preventDefault()`, when CSS `touch-action` (`none`/`pan-x`) or `overscroll-behavior-y` (`contain`/`none`) forbids vertical overscroll, or when the root page has `overflow: hidden` / `position: fixed`.

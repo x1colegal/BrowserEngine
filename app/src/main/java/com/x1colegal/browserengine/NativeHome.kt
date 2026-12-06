@@ -92,6 +92,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.runtime.produceState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -371,7 +372,7 @@ internal fun NativeHomeScreen(
     @OptIn(ExperimentalMaterial3Api::class)
     val feedContent: @Composable () -> Unit = {
         LazyColumn(
-            modifier = Modifier.widthIn(max = 840.dp).fillMaxSize().imePadding(),
+            modifier = Modifier.widthIn(max = 840.dp).fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -1013,19 +1014,21 @@ private fun WeatherBackdrop(weather: WeatherInfo?, modifier: Modifier) {
         animationSpec = infiniteRepeatable(tween(durationMillis = 18_000, easing = LinearEasing)),
         label = "Sky phase"
     )
+    val topGlowColors = remember(glow) { listOf(glow.copy(alpha = 0.42f), Color.Transparent) }
+    val horizonGlowColors = remember(glow) { listOf(glow.copy(alpha = 0.22f), Color.Transparent) }
     Box(modifier.background(Brush.verticalGradient(listOf(top, bottom)))) {
         Canvas(Modifier.matchParentSize().blur(24.dp)) {
             val wave = kotlin.math.sin(phase * 2 * kotlin.math.PI).toFloat()
             val center = Offset(size.width * (0.70f + wave * 0.11f), size.height * 0.22f)
             val radius = size.width * 0.72f
             drawCircle(
-                brush = Brush.radialGradient(listOf(glow.copy(alpha = 0.42f), Color.Transparent), center, radius),
+                brush = Brush.radialGradient(topGlowColors, center, radius),
                 radius = radius,
                 center = center
             )
             val horizon = Offset(size.width * (0.22f - wave * 0.11f), size.height * 0.70f)
             drawCircle(
-                brush = Brush.radialGradient(listOf(glow.copy(alpha = 0.22f), Color.Transparent), horizon, radius),
+                brush = Brush.radialGradient(horizonGlowColors, horizon, radius),
                 radius = radius,
                 center = horizon
             )
@@ -1247,12 +1250,14 @@ private fun rememberRemoteImageState(
 
 @Composable
 internal fun SiteFavicon(bitmap: ImageBitmap, description: String?, modifier: Modifier) {
-    val opaqueBorder = remember(bitmap) {
-        val pixels = bitmap.toPixelMap()
-        (0 until pixels.width).all { x ->
-            pixels[x, 0].alpha == 1f && pixels[x, pixels.height - 1].alpha == 1f
-        } && (0 until pixels.height).all { y ->
-            pixels[0, y].alpha == 1f && pixels[pixels.width - 1, y].alpha == 1f
+    val opaqueBorder by produceState(false, bitmap) {
+        value = withContext(Dispatchers.Default) {
+            val pixels = bitmap.toPixelMap()
+            (0 until pixels.width).all { x ->
+                pixels[x, 0].alpha == 1f && pixels[x, pixels.height - 1].alpha == 1f
+            } && (0 until pixels.height).all { y ->
+                pixels[0, y].alpha == 1f && pixels[pixels.width - 1, y].alpha == 1f
+            }
         }
     }
     BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
@@ -1276,7 +1281,10 @@ private fun PinnedSitesGrid(
     executor: GeckoWebExecutor
 ) {
     val context = LocalContext.current.applicationContext
-    var sites by remember { mutableStateOf(loadPinnedSites(context)) }
+    var sites by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    LaunchedEffect(Unit) {
+        sites = withContext(Dispatchers.IO) { loadPinnedSites(context) }
+    }
     var editingIndex by remember { mutableStateOf<Int?>(null) }
     var menuIndex by remember { mutableStateOf<Int?>(null) }
     var holdingShortcut by remember { mutableStateOf(false) }

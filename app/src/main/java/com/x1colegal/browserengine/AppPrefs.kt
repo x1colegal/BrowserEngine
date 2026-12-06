@@ -14,6 +14,7 @@ import java.io.FileOutputStream
 import java.nio.charset.Charset
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.Executors
 
 internal class AppPrefs private constructor(
     private val file: File,
@@ -119,7 +120,13 @@ internal class AppPrefs private constructor(
         return migrated
     }
 
-    private fun persistLocked(): Boolean {
+    private val persistLock = Any()
+
+    private fun persistLocked(): Boolean = synchronized(persistLock) {
+        persistSnapshotLocked(LinkedHashMap(data))
+    }
+
+    private fun persistSnapshotLocked(snapshot: Map<String, Any?>): Boolean {
         val dir = file.parentFile ?: return false
         if (!dir.exists() && !dir.mkdirs()) return false
         val temp = File(dir, "${file.name}.tmp")
@@ -131,7 +138,7 @@ internal class AppPrefs private constructor(
                 serializer.text("\n")
                 serializer.startTag(null, "map")
                 serializer.text("\n")
-                for ((key, value) in data) {
+                for ((key, value) in snapshot) {
                     when (value) {
                         is String -> {
                             val parsed = tryParseJsonContainer(value)
@@ -294,8 +301,29 @@ internal class AppPrefs private constructor(
         }
 
         override fun commit(): Boolean {
+            val changed = applyInMemoryLocked()
+            val ok = synchronized(persistLock) {
+                val snapshot = synchronized(lock) { LinkedHashMap(data) }
+                persistSnapshotLocked(snapshot)
+            }
+            notifyListeners(changed)
+            return ok
+        }
+
+        override fun apply() {
+            val changed = applyInMemoryLocked()
+            val snapshot = synchronized(lock) { LinkedHashMap(data) }
+            ioExecutor.execute {
+                synchronized(persistLock) {
+                    persistSnapshotLocked(snapshot)
+                }
+            }
+            notifyListeners(changed)
+        }
+
+        private fun applyInMemoryLocked(): List<String> {
             val changed = ArrayList<String>()
-            val ok = synchronized(lock) {
+            synchronized(lock) {
                 if (clearRequested) {
                     if (data.isNotEmpty()) {
                         changed.addAll(data.keys)
@@ -315,14 +343,8 @@ internal class AppPrefs private constructor(
                     }
                 }
                 pending.clear()
-                persistLocked()
             }
-            notifyListeners(changed)
-            return ok
-        }
-
-        override fun apply() {
-            commit()
+            return changed
         }
     }
 
@@ -343,6 +365,7 @@ internal class AppPrefs private constructor(
         private val CP1252: Charset = Charset.forName("windows-1252")
         private val REMOVED = Any()
         private val instances = ConcurrentHashMap<String, AppPrefs>()
+        private val ioExecutor = Executors.newSingleThreadExecutor()
 
         private fun tryParseJsonContainer(value: String): Any? {
             val trimmed = value.trim()
