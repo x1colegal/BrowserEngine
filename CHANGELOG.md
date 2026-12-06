@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.9
+
+- Read `BrowserEngine/<version>` in `User-Agent` from `AndroidManifest.xml` (`manifestVersionName`) instead of `BuildConfig.VERSION_NAME`, and report the real `Build.VERSION.RELEASE` Android version in the `User-Agent` instead of spoofing Android 17.
+
 ## 5.8
 
 - Keep ExoPlayer PiP strictly in `PipActivity` (do not enter PiP on `MainActivity` in `onUserLeaveHint`), gate the `"Playing on PiP"` overlay on `PipSessionHost.exoActive && PipSessionHost.inPipMode`, and only auto-enter PiP on leave/request when a video is playing in fullscreen (or standalone `media` playing).

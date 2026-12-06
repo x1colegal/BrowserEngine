@@ -185,15 +185,19 @@ internal object BrowserNetwork {
         }
     }
 
-    fun agent(desktop: Boolean): String {
-        val mobileAgent = Regex("""(rv:|Gecko/|Firefox/)(\d+)\.0\b""")
+    fun agent(desktop: Boolean, context: Context? = null): String {
+        val rawMobile = Regex("""(rv:|Gecko/|Firefox/)(\d+)\.0\b""")
             .replace(GeckoSession.getDefaultUserAgent(), "$1$2")
+        val mobileAgent = Regex("""\bAndroid [^;)]+""")
+            .replace(rawMobile, "Android ${Build.VERSION.RELEASE}")
         val agent = if (desktop) {
             "Mozilla/5.0 (X11; Desktop; rv:${mobileAgent.substringAfter("; rv:")}"
         } else {
             mobileAgent
         }
-        return "$agent BrowserEngine/${BuildConfig.VERSION_NAME}"
+        val ctx = context ?: GeckoAppShell.getApplicationContext()
+        val version = ctx?.let(::manifestVersionName).orEmpty()
+        return if (version.isNotEmpty()) "$agent BrowserEngine/$version" else "$agent BrowserEngine"
     }
 
     fun mediaMime(url: String, contentType: String?): String? {
