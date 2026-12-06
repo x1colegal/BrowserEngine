@@ -229,7 +229,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private val supportsPip: Boolean
-        get() = Build.VERSION.SDK_INT >= 26 &&
+        get() = BuildConfig.FLAVOR != "legacy" &&
+            Build.VERSION.SDK_INT >= 26 &&
             packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -417,6 +418,7 @@ class MainActivity : ComponentActivity() {
         val pipWindowAlive = pipAct != null && !pipAct.isFinishing && !pipAct.isDestroyed &&
             (Build.VERSION.SDK_INT < 24 || pipAct.isInPictureInPictureMode || PipSessionHost.inPipMode)
         if (!pipWindowAlive) {
+            PipSessionHost.exoTabId?.let(PipSessionHost::stopExoForTab)
             browser.tabs.forEach { tab ->
                 if (tab.pipSession != null || tab.pendingClonedPip) {
                     tab.exitClonedPip()
@@ -482,12 +484,17 @@ class MainActivity : ComponentActivity() {
         return runCatching { enterPictureInPictureMode(currentPipParams()) }.getOrDefault(false)
     }
 
-    private fun enterExoPip(tab: BrowserSession, aspectOverride: Rational? = null, deferLaunch: Boolean = false): Boolean {
+    private fun enterExoPip(
+        tab: BrowserSession,
+        aspectOverride: Rational? = null,
+        deferLaunch: Boolean = false,
+        requirePlaying: Boolean = deferLaunch
+    ): Boolean {
         val mediaTarget = tab.media ?: tab.embeddedMedia?.target ?: return false
         if (Build.VERSION.SDK_INT < 26 || !supportsPip || PipSessionHost.session != null || PipSessionHost.exoTabId != null) return false
         val exo = nativePlayer
         val playing = exo?.let { it.isPlaying || it.playWhenReady } ?: false
-        if (deferLaunch && !playing) return false
+        if (requirePlaying && !playing) return false
         val posMs = (exo?.currentPosition?.takeIf { it > 0L } ?: tab.mediaPositionMs).coerceAtLeast(0L)
         tab.mediaPositionMs = posMs
         val aspect = aspectOverride ?: exo?.videoSize?.let { size ->
@@ -542,22 +549,18 @@ class MainActivity : ComponentActivity() {
         return launch()
     }
 
-    private fun enterCurrentVideoPip(fromUserLeave: Boolean = false): Boolean {
+    private fun enterCurrentVideoPip(deferLaunch: Boolean = false, autoLeave: Boolean = false): Boolean {
         val tab = browser.current ?: return false
         if (tab.nativeHome || tab.url.isEmpty()) return false
         if (tab.media != null || tab.embeddedMedia?.target != null) {
-            if (!fromUserLeave) return enterExoPip(tab, deferLaunch = false)
-            if (Build.VERSION.SDK_INT < 26 || !supportsPip || isInPictureInPictureMode) return false
-            val exo = nativePlayer ?: return false
-            if (!(exo.isPlaying || exo.playWhenReady)) return false
-            val size = exo.videoSize
-            pipAspect = if (size.width > 0 && size.height > 0) {
-                videoAspect((size.width * size.pixelWidthHeightRatio).toLong(), size.height.toLong())
-            } else Rational(16, 9)
-            return runCatching { enterPictureInPictureMode(currentPipParams()) }.getOrDefault(false)
+            if (autoLeave && tab.media == null && !tab.fullscreen) return false
+            return enterExoPip(tab, deferLaunch = deferLaunch, requirePlaying = deferLaunch || autoLeave)
         }
-        val eligibleWebVideo = tab.webVideoPlaying || tab.webPlaying ||
-            (tab.fullscreen && tab.webVideoAspect != null)
+        val eligibleWebVideo = if (autoLeave) {
+            tab.fullscreen && (tab.webVideoPlaying || tab.webPlaying)
+        } else {
+            tab.webVideoPlaying || tab.webPlaying || (tab.fullscreen && tab.webVideoAspect != null)
+        }
         if (Build.VERSION.SDK_INT < 26 || !supportsPip || isInPictureInPictureMode ||
             tab.nativeHome || tab.url.isEmpty() || !eligibleWebVideo
         ) return false
@@ -593,12 +596,15 @@ class MainActivity : ComponentActivity() {
         updatePipControls()
     }
 
-    override fun onPictureInPictureRequested(): Boolean = enterCurrentVideoPip()
+    override fun onPictureInPictureRequested(): Boolean {
+        if (PipSessionHost.session != null || PipSessionHost.exoActive) return false
+        return enterCurrentVideoPip(deferLaunch = false, autoLeave = true)
+    }
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         if (PipSessionHost.session != null || PipSessionHost.exoActive) return
-        enterCurrentVideoPip(fromUserLeave = true)
+        enterCurrentVideoPip(deferLaunch = false, autoLeave = true)
     }
 
     private var pipAndroidMediaSession: android.media.session.MediaSession? = null
@@ -4078,9 +4084,12 @@ private fun BrowserContent(
         }
     }) { padding ->
         val pullToRefreshEnabled = ServerExperiment.PULL_TO_REFRESH.key in activeExperiments
-        val canPullToRefresh = pullToRefreshEnabled && screen == Screen.Browser &&
+        val canWebPullToRefresh = pullToRefreshEnabled && screen == Screen.Browser &&
             !browser.nativeHome && media == null && browser.url.isNotEmpty() &&
             !browser.fullscreen && !inPip && !browser.hasTextSelection && tabs.canReload(browser)
+        val canExoPullToRefresh = pullToRefreshEnabled && screen == Screen.Browser &&
+            media != null && !nativeFullscreen && !inPip && tabs.canReload(browser)
+        val canPullToRefresh = canWebPullToRefresh || canExoPullToRefresh
         val pullThresholdPx = with(density) { 64.dp.toPx() }
         val pullMaxOffsetPx = with(density) { 96.dp.toPx() }
         var pullRefreshing by remember(browser.session) { mutableStateOf(false) }
@@ -4089,8 +4098,10 @@ private fun BrowserContent(
         LaunchedEffect(pullRefreshing) {
             if (pullRefreshing) {
                 kotlinx.coroutines.delay(350L)
-                androidx.compose.runtime.snapshotFlow { browser.progress >= 100 || browser.failure != null }
-                    .first { it }
+                if (media == null) {
+                    androidx.compose.runtime.snapshotFlow { browser.progress >= 100 || browser.failure != null }
+                        .first { it }
+                }
                 pullRefreshing = false
             } else {
                 webPullState.animateToHidden()
@@ -4129,15 +4140,65 @@ private fun BrowserContent(
                 LaunchedEffect(media.url, browser.mediaReload) {
                     tabs.probeMediaConnection(media.url)
                 }
-                key(browser.id, browser.mediaReload) {
-                    VideoPlayer(
-                        media, browser.desktop, tabs.executor, lifecycleOwner,
-                        supportsPip, inPip, nativeFullscreen, enterPip,
-                        { nativeFullscreen = !nativeFullscreen }, onNativePlayer,
-                        initialPositionMs = browser.mediaPositionMs,
-                        onPositionChanged = { browser.mediaPositionMs = it },
-                        onMediaCertificate = browser::updateMediaCertificate
-                    )
+                Box(
+                    Modifier.fillMaxSize().pointerInput(canExoPullToRefresh, pullRefreshing) {
+                        if (!canExoPullToRefresh) return@pointerInput
+                        val touchSlop = viewConfiguration.touchSlop
+                        awaitPointerEventScope {
+                            while (true) {
+                                val down = awaitPointerEvent(PointerEventPass.Initial)
+                                val downChange = down.changes.firstOrNull { it.changedToDownIgnoreConsumed() } ?: continue
+                                val pointerId = downChange.id
+                                var totalX = 0f
+                                var totalY = 0f
+                                var pulling = false
+                                var aborted = false
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                    if (!change.pressed) break
+                                    val delta = change.position - change.previousPosition
+                                    totalX += delta.x
+                                    totalY += delta.y
+                                    if (!pulling && !aborted) {
+                                        if (kotlin.math.abs(totalX) > touchSlop && kotlin.math.abs(totalX) > kotlin.math.abs(totalY)) {
+                                            aborted = true
+                                        } else if (totalY < -touchSlop) {
+                                            aborted = true
+                                        } else if (totalY > touchSlop) {
+                                            pulling = true
+                                        }
+                                    }
+                                    if (pulling) {
+                                        change.consume()
+                                        val clamped = totalY.coerceIn(0f, pullMaxOffsetPx)
+                                        if (!pullRefreshing) {
+                                            uiScope.launch { webPullState.snapTo((clamped / pullThresholdPx).coerceIn(0f, 1.5f)) }
+                                        }
+                                    }
+                                }
+                                if (pulling) {
+                                    if (totalY >= pullThresholdPx && canExoPullToRefresh && !pullRefreshing) {
+                                        pullRefreshing = true
+                                        tabs.reload(browser)
+                                    } else if (!pullRefreshing) {
+                                        uiScope.launch { webPullState.animateToHidden() }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ) {
+                    key(browser.id, browser.mediaReload) {
+                        VideoPlayer(
+                            media, browser.desktop, tabs.executor, lifecycleOwner,
+                            supportsPip, inPip, nativeFullscreen, enterPip,
+                            { nativeFullscreen = !nativeFullscreen }, onNativePlayer,
+                            initialPositionMs = browser.mediaPositionMs,
+                            onPositionChanged = { browser.mediaPositionMs = it },
+                            onMediaCertificate = browser::updateMediaCertificate
+                        )
+                    }
                 }
             } else if (media == null) {
                 key(browser.session) {
@@ -4331,7 +4392,7 @@ private fun BrowserContent(
                                 browser.url.isNotEmpty() && browser.failure == null
                             if (!showSource) it.resetContextPress()
                             it.visibility = if (showSource) View.VISIBLE else View.INVISIBLE
-                            it.pullEnabled = canPullToRefresh && showSource
+                            it.pullEnabled = canWebPullToRefresh && showSource
                             it.isAtTop = browser.atTop
                             it.isRefreshing = pullRefreshing
                             it.pullTriggerThresholdPx = pullThresholdPx
@@ -4342,7 +4403,7 @@ private fun BrowserContent(
                                 }
                             }
                             it.onPullRelease = { triggered ->
-                                if (triggered && canPullToRefresh) {
+                                if (triggered && canWebPullToRefresh) {
                                     pullRefreshing = true
                                     tabs.reload(browser)
                                 } else {
@@ -5471,7 +5532,7 @@ private fun CertificateName(cn: String, o: String, ou: String) {
                 Modifier.fillMaxSize().background(Color.Black).clickable { PipSessionHost.closePip?.invoke() },
                 contentAlignment = Alignment.Center
             ) {
-                Text("Already Playing on PiP", color = Color.White, style = MaterialTheme.typography.titleMedium)
+                Text("Playing on PiP", color = Color.White, style = MaterialTheme.typography.titleMedium)
             }
         }
         if (!inPip && !exoInPip && showTracks) {

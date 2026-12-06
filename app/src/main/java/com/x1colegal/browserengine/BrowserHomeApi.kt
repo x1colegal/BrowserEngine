@@ -78,7 +78,7 @@ internal fun manifestVersionName(context: Context): String = runCatching {
         @Suppress("DEPRECATION")
         context.packageManager.getPackageInfo(pkg, 0).versionName
     }
-}.getOrNull()?.takeIf { it.isNotBlank() } ?: BuildConfig.VERSION_NAME
+}.getOrNull()?.trim().orEmpty()
 
 private fun apiRequest(
     context: Context,
@@ -475,6 +475,9 @@ internal enum class ServerExperiment(val key: String) {
     PULL_TO_REFRESH("pull_to_refresh")
 }
 
+internal class UnknownServerExperimentException(unknownKeys: List<String>) :
+    RuntimeException("Unrecognized server experiments: ${unknownKeys.joinToString()}")
+
 internal data class HomeTabConfig(val uiName: String, val internalName: String)
 
 internal object ServerExperiments {
@@ -591,7 +594,14 @@ internal object ServerExperiments {
         }
         val request = JSONObject().put("token", token)
         val response = apiRequest(context, executor, "/server/experiments/get", request, onBackoff = onBackoff)
-        val flags = response.getJSONObject("experiments")
+        val flags = response.getJSONObject("experiment_flags")
+        val knownKeys = ServerExperiment.entries.map { it.key }.toSet()
+        val unknownKeys = flags.keys().asSequence().filter { it !in knownKeys }.toList()
+        if (unknownKeys.isNotEmpty()) {
+            val error = UnknownServerExperimentException(unknownKeys)
+            android.os.Handler(android.os.Looper.getMainLooper()).post { throw error }
+            throw error
+        }
         val enabled = ServerExperiment.entries.filter { flags.opt(it.key) == true }.map { it.key }.toSet()
         settings.edit()
             .remove("home_tabs")

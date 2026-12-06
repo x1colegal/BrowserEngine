@@ -1,5 +1,12 @@
 # Changelog
 
+## 5.8
+
+- Keep ExoPlayer PiP strictly in `PipActivity` (do not enter PiP on `MainActivity` in `onUserLeaveHint`), gate the `"Playing on PiP"` overlay on `PipSessionHost.exoActive && PipSessionHost.inPipMode`, and only auto-enter PiP on leave/request when a video is playing in fullscreen (or standalone `media` playing).
+- Add pull-to-refresh support to standalone ExoPlayer (`VideoPlayer`) when `pull_to_refresh` is enabled and not in fullscreen/PiP.
+- Disable Picture-in-Picture (`supportsPip`) on the `legacy` flavor.
+- Crash immediately with `UnknownServerExperimentException` when `/server/experiments/get` returns any unrecognized `ServerExperiment` key instead of silently ignoring it, and read the `experiment_flags` response key for 5.8+.
+
 ## 5.7
 
 - Download in-app APK updates using `GeckoWebExecutor` (`BrowserNetwork.fetchBlocking`) instead of Android's `HttpURLConnection`, so updates use Gecko's HTTP/TLS stack.
