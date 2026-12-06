@@ -39,7 +39,6 @@ try {
   else if (code.includes("NOT_YET_VALID")) heading.textContent = "This Connection Uses a Certificate That Is Not Yet Valid";
   else if (code.includes("BAD_CERT_DOMAIN")) heading.textContent = "This Connection Uses a Certificate for a Different Site";
   else if (code.includes("REVOKED")) heading.textContent = "This Connection Uses a Revoked Certificate";
-  else if (code.includes("SELF_SIGNED")) heading.textContent = "This Connection Uses a Self-Signed Certificate";
   if (code) {
     const details = document.querySelector("#code");
     details.textContent = code;

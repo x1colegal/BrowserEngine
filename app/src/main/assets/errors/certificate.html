@@ -25,7 +25,6 @@ try {
   else if (code.includes("NOT_YET_VALID")) reason.textContent = "The site's certificate is not yet valid.";
   else if (code.includes("BAD_CERT_DOMAIN")) reason.textContent = "The certificate does not match this site.";
   else if (code.includes("REVOKED")) reason.textContent = "The site's certificate has been revoked.";
-  else if (code.includes("SELF_SIGNED")) reason.textContent = "The site uses a self-signed certificate.";
   if (code) reason.append(" (" + code + ")");
   proceed.hidden = locked || !error.errorIsOverridable || error.hasHSTS || error.hasHPKP;
 } catch (_) {}

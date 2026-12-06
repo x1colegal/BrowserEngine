@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.4
+
+- Match Chrome Android's pull-to-refresh rules and sensitivity (`64.dp` trigger threshold, `0.5f` drag rate, `1.5x touchSlop`), suppressing pull-to-refresh when `touchstart`/`touchmove` calls `preventDefault()`, when CSS `touch-action` (`none`/`pan-x`) or `overscroll-behavior-y` (`contain`/`none`) forbids vertical overscroll, or when the root page has `overflow: hidden` / `position: fixed`.
+- Always show the Untrusted Certificate heading instead of alternating with Self-Signed for self-signed certificates, display specific `WebRequestError` reasons (e.g. "Domain doesn't exist.", "Server returned an empty response.", "Connection was refused.") on load failure, and show Chrome-style `HTTP ERROR <code>` messages when an HTTP `>= 400` response has an empty body.
+- Differentiate saved form logins by port (sending `location.origin || location.host` on `login_focus`, matching host + port in `PasswordManager.listForDomain`, and keeping GeckoView's portless `onLoginFetch` from overwriting `activeSuggestions`), and show a delete `X` button on each saved password chip in `LoginSuggestionBar`.
+
 ## 5.3
 
 - Fix `reload()` unexpectedly reverting Desktop Mode back to Mobile when a site redirected to another host by removing `syncDesktopMode()` from `reload()`.

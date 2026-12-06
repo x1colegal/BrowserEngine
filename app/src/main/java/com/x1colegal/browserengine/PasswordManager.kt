@@ -38,15 +38,32 @@ internal object PasswordManager {
     var activeSuggestions by mutableStateOf<List<SavedLogin>>(emptyList())
 
     fun listForDomain(context: Context, domain: String): List<SavedLogin> {
-        val host = domain.trim().lowercase()
-        if (host.isBlank()) return emptyList()
+        val (targetHost, targetPort) = parseHostPort(domain) ?: return emptyList()
         return loadAll(context).filter {
-            val savedHost = (it.origin.toHttpUriOrNull()?.httpHost ?: it.origin).trim().lowercase()
-            if (savedHost.isBlank()) false
-            else savedHost == host ||
-                (host.contains('.') && savedHost.endsWith(".$host")) ||
-                (savedHost.contains('.') && host.endsWith(".$savedHost"))
+            val (savedHost, savedPort) = parseHostPort(it.origin) ?: return@filter false
+            val hostMatches = savedHost == targetHost ||
+                (targetHost.contains('.') && savedHost.endsWith(".$targetHost")) ||
+                (savedHost.contains('.') && targetHost.endsWith(".$savedHost"))
+            if (!hostMatches) false
+            else if (targetPort != null && savedPort != null) savedPort == targetPort
+            else true
         }
+    }
+
+    private fun parseHostPort(raw: String): Pair<String, Int?>? {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return null
+        val withScheme = trimmed.toHttpUriOrNull()
+        if (withScheme != null) {
+            val host = withScheme.httpHost?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+            val port = withScheme.port.takeIf { it > 0 }
+                ?: if (withScheme.scheme.equals("https", true)) 443 else 80
+            return host to port
+        }
+        val parsed = "https://$trimmed".toHttpUriOrNull()
+        val host = parsed?.httpHost?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: trimmed.lowercase()
+        val port = parsed?.port?.takeIf { it > 0 }
+        return host to port
     }
 
     fun saveOrUpdate(context: Context, login: SavedLogin) {
@@ -80,7 +97,6 @@ internal object PasswordManager {
         object : Autocomplete.StorageDelegate {
             override fun onLoginFetch(domain: String): GeckoResult<Array<Autocomplete.LoginEntry>> {
                 val matches = listForDomain(context, domain)
-                activeSuggestions = matches
                 val entries = matches.map {
                     Autocomplete.LoginEntry.Builder()
                         .origin(it.origin)
@@ -163,7 +179,7 @@ internal fun LoginSuggestionBar(
         ) {
             Row(
                 modifier = Modifier
-                    .weight(1f)
+                    .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -173,26 +189,39 @@ internal fun LoginSuggestionBar(
                         color = MaterialTheme.colorScheme.secondaryContainer,
                         modifier = Modifier.clickable { onSelect(item) }
                     ) {
-                        Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-                            Text(
-                                item.username.ifBlank { "(no username)" },
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                "••••••••",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.7f),
-                                maxLines = 1
-                            )
+                        Row(
+                            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Column {
+                                Text(
+                                    item.username.ifBlank { "(no username)" },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    "••••••••",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.7f),
+                                    maxLines = 1
+                                )
+                            }
+                            IconButton(
+                                onClick = { confirmDelete = item },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = "Delete saved password",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         }
                     }
                 }
-            }
-            IconButton(onClick = { confirmDelete = suggestions.firstOrNull() }) {
-                Icon(Icons.Default.Close, contentDescription = "Delete saved password")
             }
         }
     }

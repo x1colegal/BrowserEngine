@@ -15,6 +15,7 @@
       const navProtocol = navigation?.nextHopProtocol || "";
       const redirects = Math.max(details?.redirects || 0, navigation?.redirectCount || 0);
       const statusCode = details?.statusCode || navigation?.responseStatus || 0;
+      checkEmptyHttpError(statusCode);
       const payload = details ? {...details, navProtocol, redirects, statusCode}
         : (navProtocol || redirects || statusCode ? {url: location.href, navProtocol, redirects, statusCode} : null);
       if (payload) {
@@ -37,9 +38,28 @@
     }
   }
 
+  let emptyErrorReported = false;
+  function checkEmptyHttpError(statusCode) {
+    if (emptyErrorReported || window !== window.top || statusCode < 400) return;
+    if (document.readyState === "loading") return;
+    const b = document.body;
+    const isEmpty = !b || (
+      b.innerText.trim() === "" &&
+      b.querySelectorAll("img,svg,video,audio,canvas,iframe,object,embed,input,button,form").length === 0
+    );
+    if (!isEmpty) return;
+    emptyErrorReported = true;
+    browser.runtime.sendNativeMessage("connection", {
+      event: "empty_http_error",
+      statusCode
+    }).catch(() => {});
+  }
+
   report();
   window.addEventListener("pageshow", () => {
     if (window !== window.top) return;
+    const navStatus = performance.getEntriesByType("navigation")[0]?.responseStatus || 0;
+    checkEmptyHttpError(details?.statusCode || navStatus);
     report();
     browser.runtime.sendNativeMessage("connection", {
       event: "pageshow",
@@ -148,20 +168,36 @@
   }
 
   function isTargetAtTop(target) {
+    const root = document.documentElement;
+    const body = document.body;
     const winY = window.scrollY || window.pageYOffset ||
-      document.documentElement?.scrollTop || document.body?.scrollTop || 0;
+      root?.scrollTop || body?.scrollTop || 0;
     if (winY > 1) return false;
+    for (const edge of [root, body]) {
+      if (!edge) continue;
+      const s = getComputedStyle(edge);
+      if (s.overscrollBehaviorY === "contain" || s.overscrollBehaviorY === "none") return false;
+      if (s.overflowY === "hidden" && edge.scrollHeight <= window.innerHeight + 1) return false;
+    }
+    if (body) {
+      const bs = getComputedStyle(body);
+      if (bs.position === "fixed" && bs.overflowY === "hidden") return false;
+    }
     let el = target && target.nodeType === 1 ? target : target?.parentElement;
     while (el) {
       if (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return false;
       if ((el.scrollTop || 0) > 1) return false;
+      const s = getComputedStyle(el);
+      if (s.overscrollBehaviorY === "contain" || s.overscrollBehaviorY === "none") return false;
+      const ta = s.touchAction;
+      if (ta === "none" || ta === "pan-x" || ta === "pan-left" || ta === "pan-right") return false;
       el = el.parentElement;
     }
     return true;
   }
 
   document.addEventListener("touchstart", e => {
-    const atTop = isTargetAtTop(e.target);
+    const atTop = !e.defaultPrevented && isTargetAtTop(e.target);
     lastPullAtTop = atTop;
     if (window === window.top) {
       browser.runtime.sendNativeMessage("connection", {
@@ -169,7 +205,10 @@
         atTop
       }).catch(() => {});
     }
-  }, { capture: true, passive: true });
+  }, { capture: false, passive: true });
+  document.addEventListener("touchmove", e => {
+    if (e.defaultPrevented) sendPullState(false);
+  }, { capture: false, passive: true });
   document.addEventListener("scroll", e => {
     const target = e.target === document ? document.scrollingElement : e.target;
     if (target && (target.scrollTop || 0) > 1) {

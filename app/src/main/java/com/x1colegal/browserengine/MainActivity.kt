@@ -800,6 +800,49 @@ private sealed interface TabDestination {
 }
 private const val LOAD_ERROR_URI = "resource://android/assets/errors/load-error.html"
 
+private fun describeHttpStatusError(statusCode: Int): String = when (statusCode) {
+    400 -> "This page isn't working\nHTTP ERROR 400 — Bad Request"
+    401 -> "This page isn't working\nHTTP ERROR 401 — Unauthorized"
+    403 -> "Access to this site was denied\nHTTP ERROR 403 — Forbidden"
+    404 -> "This page can't be found\nHTTP ERROR 404 — Not Found"
+    408 -> "This page isn't working\nHTTP ERROR 408 — Request Timeout"
+    429 -> "Too many requests\nHTTP ERROR 429"
+    500 -> "This page isn't working\nHTTP ERROR 500 — Internal Server Error"
+    502 -> "This page isn't working\nHTTP ERROR 502 — Bad Gateway"
+    503 -> "This page isn't working\nHTTP ERROR 503 — Service Unavailable"
+    504 -> "This page isn't working\nHTTP ERROR 504 — Gateway Timeout"
+    else -> "This page isn't working\nHTTP ERROR $statusCode"
+}
+
+private fun describeWebRequestError(error: WebRequestError): String = when (error.code) {
+    WebRequestError.ERROR_UNKNOWN_HOST -> "Could not load this site\nDomain doesn't exist."
+    WebRequestError.ERROR_CONNECTION_REFUSED -> "Could not load this site\nConnection was refused."
+    WebRequestError.ERROR_NET_RESET -> "Could not load this site\nServer returned an empty response."
+    WebRequestError.ERROR_NET_INTERRUPT -> "Could not load this site\nConnection was interrupted."
+    WebRequestError.ERROR_NET_TIMEOUT -> "Could not load this site\nThe connection timed out."
+    WebRequestError.ERROR_OFFLINE -> "Could not load this site\nDevice is offline."
+    WebRequestError.ERROR_REDIRECT_LOOP -> "Could not load this site\nToo many redirects."
+    WebRequestError.ERROR_PORT_BLOCKED -> "Could not load this site\nPort is blocked."
+    WebRequestError.ERROR_UNKNOWN_SOCKET_TYPE -> "Could not load this site\nNetwork socket error."
+    WebRequestError.ERROR_HTTPS_ONLY -> "Could not load this site\nHTTPS-Only mode blocked an insecure connection."
+    WebRequestError.ERROR_CORRUPTED_CONTENT -> "Could not load this site\nCorrupted response."
+    WebRequestError.ERROR_CONTENT_CRASHED -> "Could not load this site\nPage crashed while loading."
+    WebRequestError.ERROR_INVALID_CONTENT_ENCODING -> "Could not load this site\nUnsupported content encoding."
+    WebRequestError.ERROR_UNSAFE_CONTENT_TYPE -> "Could not load this site\nUnsafe content type."
+    WebRequestError.ERROR_MALFORMED_URI -> "Could not load this site\nInvalid web address."
+    WebRequestError.ERROR_UNKNOWN_PROTOCOL -> "Could not load this site\nUnsupported protocol."
+    WebRequestError.ERROR_FILE_NOT_FOUND -> "Could not load this site\nFile not found."
+    WebRequestError.ERROR_FILE_ACCESS_DENIED -> "Could not load this site\nFile access denied."
+    WebRequestError.ERROR_DATA_URI_TOO_LONG -> "Could not load this site\nData URI is too long."
+    WebRequestError.ERROR_PROXY_CONNECTION_REFUSED -> "Could not load this site\nProxy connection was refused."
+    WebRequestError.ERROR_UNKNOWN_PROXY_HOST -> "Could not load this site\nProxy host doesn't exist."
+    WebRequestError.ERROR_SAFEBROWSING_MALWARE_URI,
+    WebRequestError.ERROR_SAFEBROWSING_UNWANTED_URI,
+    WebRequestError.ERROR_SAFEBROWSING_HARMFUL_URI,
+    WebRequestError.ERROR_SAFEBROWSING_PHISHING_URI -> "Could not load this site\nBlocked as potentially unsafe."
+    else -> "Could not load this site"
+}
+
 private class BrowserTabs(
     context: Context,
     urls: List<String>,
@@ -1206,13 +1249,13 @@ private class BrowserGeckoView(context: Context) : GeckoView(context) {
                     val pullDy = event.y - pullStartY
                     val pullDx = event.x - pullStartX
                     if (!pullActive) {
-                        val activationSlop = touchSlop * 4f
+                        val activationSlop = touchSlop * 1.5f
                         val elapsed = event.eventTime - pullStartTime
-                        if (elapsed > 420L) {
+                        if (elapsed > 380L) {
                             pullTracking = false
-                        } else if (pullDy < -touchSlop || abs(pullDx) > touchSlop * 2f) {
+                        } else if (pullDy < -touchSlop || abs(pullDx) > touchSlop * 1.5f) {
                             pullTracking = false
-                        } else if (elapsed >= 40L && pullDy > activationSlop && pullDy > abs(pullDx) * 2.5f) {
+                        } else if (elapsed >= 40L && pullDy > activationSlop && pullDy > abs(pullDx) * 1.5f) {
                             if (!isAtTop) {
                                 pullTracking = false
                             } else {
@@ -1225,7 +1268,7 @@ private class BrowserGeckoView(context: Context) : GeckoView(context) {
                         }
                     }
                     if (pullActive) {
-                        currentPullPx = ((pullDy - touchSlop * 4f).coerceAtLeast(0f)) * 0.5f
+                        currentPullPx = ((pullDy - touchSlop * 1.5f).coerceAtLeast(0f)) * 0.5f
                         onPullProgress?.invoke(currentPullPx)
                         return true
                     }
@@ -1941,11 +1984,7 @@ private class BrowserSession(
                         }
                     }
                     else -> {
-                        failure = when (error.code) {
-                            WebRequestError.ERROR_UNKNOWN_HOST -> "The site could not be found."
-                            WebRequestError.ERROR_NET_TIMEOUT -> "The connection timed out."
-                            else -> "The page could not be loaded."
-                        }
+                        failure = describeWebRequestError(error)
                         GeckoResult.fromValue(LOAD_ERROR_URI)
                     }
                 }
@@ -2151,6 +2190,11 @@ private class BrowserSession(
                                 "viewport=${message.optString("viewport")} protocol=${message.optString("nextHopProtocol")} " +
                                 "serviceWorker=${message.optBoolean("serviceWorker")} workerStart=${message.optDouble("workerStart", 0.0)}"
                         )
+                    } else if (message.optString("event") == "empty_http_error") {
+                        val code = message.optInt("statusCode", 0)
+                        if (code >= 400 && failure == null) {
+                            failure = describeHttpStatusError(code)
+                        }
                     } else if (message.optString("event") == "pull_state") {
                         atTop = message.optBoolean("atTop", true)
                     } else if (message.optString("event") == "focused_rect") {
@@ -3562,8 +3606,8 @@ private fun BrowserContent(
         val canPullToRefresh = pullToRefreshEnabled && screen == Screen.Browser &&
             !browser.nativeHome && media == null && browser.url.isNotEmpty() &&
             !browser.fullscreen && !inPip && !browser.hasTextSelection && tabs.canReload(browser)
-        val pullThresholdPx = with(density) { 112.dp.toPx() }
-        val pullMaxOffsetPx = with(density) { 136.dp.toPx() }
+        val pullThresholdPx = with(density) { 64.dp.toPx() }
+        val pullMaxOffsetPx = with(density) { 96.dp.toPx() }
         var pullDistancePx by remember(browser.session) { mutableFloatStateOf(0f) }
         var pullRefreshing by remember(browser.session) { mutableStateOf(false) }
         @OptIn(ExperimentalMaterial3Api::class)
@@ -4069,9 +4113,19 @@ private fun BrowserContent(
                             }
                         }
                         browser.failure != null -> Column(
-                            Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally
+                            Modifier.align(Alignment.Center).padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text(browser.failure.orEmpty())
+                            val parts = browser.failure.orEmpty().split('\n', limit = 2)
+                            Text(parts[0], style = MaterialTheme.typography.titleMedium)
+                            if (parts.size > 1 && parts[1].isNotBlank()) {
+                                Text(
+                                    parts[1],
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                             TextButton(onClick = browser::reload) { Text("Try again") }
                         }
                     }

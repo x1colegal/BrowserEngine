@@ -660,7 +660,7 @@
 
   document.addEventListener("focusin", event => {
     if (isLoginFocusTarget(event.target)) {
-      send({action: "login_focus", domain: location.hostname});
+      send({action: "login_focus", domain: location.origin || location.host});
     } else {
       send({action: "login_blur"});
     }
