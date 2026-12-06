@@ -34,6 +34,7 @@ internal object PipSessionHost {
     var exoActive by mutableStateOf(false)
     var exoTabId: Long? = null
     var exoLaunchId: String? = null
+    var exoTrackSelectionParameters: com.google.android.exoplayer2.trackselection.TrackSelectionParameters? = null
     var stopExo: (() -> Unit)? = null
     var onAction: ((Boolean) -> Unit)? = null
     var onClosed: ((Boolean) -> Unit)? = null
@@ -41,7 +42,7 @@ internal object PipSessionHost {
     var onExoClosed: ((Long, Boolean) -> Unit)? = null
     var closePip: (() -> Unit)? = null
     var activeActivity: java.lang.ref.WeakReference<PipActivity>? = null
-    var inPipMode: Boolean = false
+    var inPipMode by mutableStateOf(false)
 
     fun stopExoForTab(tabId: Long) {
         if (exoTabId != tabId) return
@@ -50,6 +51,7 @@ internal object PipSessionHost {
         if (stop == null) {
             exoTabId = null
             exoLaunchId = null
+            exoTrackSelectionParameters = null
         } else {
             stop()
         }
@@ -132,8 +134,14 @@ class PipActivity : Activity() {
             val referer = intent.getStringExtra("referer")
             val dataSource = geckoPlaybackDataSource(this, executor, agent, referer)
             val exo = ExoPlayer.Builder(this, renderersFactory)
+                .setSeekBackIncrementMs(10_000)
+                .setSeekForwardIncrementMs(10_000)
                 .setMediaSourceFactory(com.google.android.exoplayer2.source.DefaultMediaSourceFactory(dataSource))
                 .build().apply {
+                trackSelectionParameters = PipSessionHost.exoTrackSelectionParameters
+                    ?: trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(com.google.android.exoplayer2.C.TRACK_TYPE_TEXT, true)
+                        .build()
                 setMediaItem(
                     MediaItem.Builder()
                         .setUri(url)
@@ -144,6 +152,9 @@ class PipActivity : Activity() {
                 playWhenReady = initialPlaying
                 var appliedInitialSeek = positionMs <= 0L
                 addListener(object : Player.Listener {
+                    override fun onTracksChanged(current: com.google.android.exoplayer2.Tracks) {
+                        selectBestTracks(this@apply, current)
+                    }
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         if (playbackState == Player.STATE_READY && !appliedInitialSeek) {
                             appliedInitialSeek = true

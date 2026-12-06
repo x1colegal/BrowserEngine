@@ -55,6 +55,29 @@
     }).catch(() => {});
   }
 
+  let mediaRedirected = false;
+  function checkStandaloneMediaDocument() {
+    if (mediaRedirected || window !== window.top) return;
+    const ct = (document.contentType || "").trim();
+    if (!/^(video|audio)\//i.test(ct)) return;
+    mediaRedirected = true;
+    for (const el of document.querySelectorAll("video, audio")) {
+      try {
+        el.pause();
+        el.removeAttribute("src");
+        el.load();
+      } catch (_) {}
+    }
+    browser.runtime.sendNativeMessage("connection", {
+      event: "open_media_document",
+      url: location.href,
+      mime: ct,
+      referer: document.referrer || ""
+    }).catch(() => {});
+  }
+  checkStandaloneMediaDocument();
+  document.addEventListener("DOMContentLoaded", checkStandaloneMediaDocument, { once: true });
+
   report();
   window.addEventListener("pageshow", () => {
     if (window !== window.top) return;
@@ -91,6 +114,30 @@
   let lastSentActive = null;
   let lastSentRatio = -1;
   let focusOutTimer = 0;
+  let focusInTimers = [];
+
+  function clearFocusInTimers() {
+    for (const id of focusInTimers) clearTimeout(id);
+    focusInTimers = [];
+  }
+
+  function effectiveFocusedBottom(el) {
+    const rect = el.getBoundingClientRect();
+    let bottom = rect.bottom;
+    let cur = el.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      const style = getComputedStyle(cur);
+      if (style.position === "fixed" || style.position === "sticky") {
+        const cr = cur.getBoundingClientRect();
+        if (cr.height > 0 && cr.height <= 220 && cr.bottom > bottom && cr.bottom - bottom <= 96) {
+          bottom = cr.bottom;
+        }
+        break;
+      }
+      cur = cur.parentElement;
+    }
+    return bottom;
+  }
 
   function keepFocusedVisible() {
     const el = activeEditable();
@@ -116,8 +163,8 @@
     }
     const vh = window.innerHeight || document.documentElement?.clientHeight || 0;
     if (vh <= 0) return;
-    const rect = el.getBoundingClientRect();
-    const bottomRatio = Math.max(0, Math.min(1, rect.bottom / vh));
+    const bottomPx = effectiveFocusedBottom(el);
+    const bottomRatio = Math.max(0, Math.min(1, bottomPx / vh));
     if (lastSentActive === true && Math.abs(bottomRatio - lastSentRatio) < 0.005) return;
     lastSentActive = true;
     lastSentRatio = bottomRatio;
@@ -140,17 +187,24 @@
 
   document.addEventListener("focusin", () => {
     clearTimeout(focusOutTimer);
+    clearFocusInTimers();
     keepFocusedVisible();
     reportFocusedRect();
-    setTimeout(() => {
-      keepFocusedVisible();
-      reportFocusedRect();
-    }, 80);
+    for (const delay of [80, 220, 450]) {
+      focusInTimers.push(setTimeout(() => {
+        keepFocusedVisible();
+        reportFocusedRect();
+      }, delay));
+    }
   }, true);
   document.addEventListener("input", () => {
     reportFocusedRect();
   }, true);
+  window.addEventListener("resize", () => {
+    if (activeEditable()) reportFocusedRect();
+  }, { passive: true });
   document.addEventListener("focusout", () => {
+    clearFocusInTimers();
     clearTimeout(focusOutTimer);
     focusOutTimer = setTimeout(() => {
       if (!activeEditable()) reportFocusedRect();

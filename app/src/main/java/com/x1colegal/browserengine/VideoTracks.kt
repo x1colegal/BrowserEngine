@@ -159,13 +159,53 @@ internal enum class DecoderMode(val label: String) {
     SOFTWARE("Force SW")
 }
 
+internal enum class CodecChoice(val label: String, val tokens: List<String>) {
+    H264("AVC", listOf("avc1", "h264", "video/avc")),
+    HEVC("HEVC", listOf("hev1", "hvc1", "hevc", "video/hevc")),
+    AV1("AV1", listOf("av01", "av1", "video/av01")),
+    VP9("VP9", listOf("vp9", "vp09", "video/x-vnd.on2.vp9")),
+    VP8("VP8", listOf("vp8", "vp08", "video/x-vnd.on2.vp8")),
+    MPEG4("MPEG-4", listOf("mp4v", "video/mp4v-es")),
+    THEORA("Theora", listOf("theora", "video/theora")),
+    H263("H.263", listOf("s263", "h263", "video/3gpp"))
+}
+
+internal enum class AudioCodecChoice(val label: String, val tokens: List<String>) {
+    MP4A("MP4A / AAC", listOf("mp4a", "aac", "audio/mp4a")),
+    OPUS("Opus", listOf("opus", "audio/opus")),
+    VORBIS("Vorbis", listOf("vorbis", "audio/vorbis")),
+    MP3("MP3", listOf("mp3", "mp4a.69", "mp4a.6b", "audio/mpeg")),
+    FLAC("FLAC", listOf("flac", "audio/flac")),
+    AC3("AC-3", listOf("ac-3", "ac3", "audio/ac3")),
+    EAC3("E-AC-3", listOf("ec-3", "eac3", "audio/eac3")),
+    PCM("PCM", listOf("pcm", "audio/raw"))
+}
+
+internal enum class QualityChoice(val label: String, val height: Int) {
+    AUTO("Auto", 0),
+    UHD2160("2160p", 2160),
+    QHD1440("1440p", 1440),
+    FHD1080("1080p", 1080),
+    HD720("720p", 720),
+    SD480("480p", 480),
+    SD360("360p", 360)
+}
+
 internal object PlaybackPreferences {
     private const val PREF_FILE = "browser"
     private const val KEY_VIDEO_DECODER = "video_decoder_mode"
     private const val KEY_AUDIO_DECODER = "audio_decoder_mode"
+    private const val KEY_VIDEO_CODEC = "preferred_video_codec"
+    private const val KEY_AUDIO_CODEC = "preferred_audio_codec"
+    private const val KEY_VIDEO_QUALITY = "default_video_quality"
+    private const val KEY_PRIORITIZE_QUALITY = "prioritize_quality_over_codec"
 
     @Volatile var videoDecoderMode = DecoderMode.AUTO
     @Volatile var audioDecoderMode = DecoderMode.AUTO
+    @Volatile var preferredVideoCodec = CodecChoice.H264
+    @Volatile var preferredAudioCodec = AudioCodecChoice.MP4A
+    @Volatile var defaultVideoQuality = QualityChoice.AUTO
+    @Volatile var prioritizeQualityOverCodec = false
 
     fun load(context: Context) {
         val prefs = AppPrefs.get(context.applicationContext, PREF_FILE)
@@ -175,6 +215,16 @@ internal object PlaybackPreferences {
         audioDecoderMode = runCatching {
             DecoderMode.valueOf(prefs.getString(KEY_AUDIO_DECODER, "AUTO")!!)
         }.getOrDefault(DecoderMode.AUTO)
+        preferredVideoCodec = runCatching {
+            CodecChoice.valueOf(prefs.getString(KEY_VIDEO_CODEC, "H264")!!)
+        }.getOrDefault(CodecChoice.H264)
+        preferredAudioCodec = runCatching {
+            AudioCodecChoice.valueOf(prefs.getString(KEY_AUDIO_CODEC, "MP4A")!!)
+        }.getOrDefault(AudioCodecChoice.MP4A)
+        defaultVideoQuality = runCatching {
+            QualityChoice.valueOf(prefs.getString(KEY_VIDEO_QUALITY, "AUTO")!!)
+        }.getOrDefault(QualityChoice.AUTO)
+        prioritizeQualityOverCodec = prefs.getBoolean(KEY_PRIORITIZE_QUALITY, false)
     }
 
     fun saveVideo(context: Context, mode: DecoderMode) {
@@ -187,6 +237,30 @@ internal object PlaybackPreferences {
         audioDecoderMode = mode
         AppPrefs.get(context.applicationContext, PREF_FILE)
             .edit().putString(KEY_AUDIO_DECODER, mode.name).apply()
+    }
+
+    fun saveVideoCodec(context: Context, codec: CodecChoice) {
+        preferredVideoCodec = codec
+        AppPrefs.get(context.applicationContext, PREF_FILE)
+            .edit().putString(KEY_VIDEO_CODEC, codec.name).apply()
+    }
+
+    fun saveAudioCodec(context: Context, codec: AudioCodecChoice) {
+        preferredAudioCodec = codec
+        AppPrefs.get(context.applicationContext, PREF_FILE)
+            .edit().putString(KEY_AUDIO_CODEC, codec.name).apply()
+    }
+
+    fun saveDefaultQuality(context: Context, quality: QualityChoice) {
+        defaultVideoQuality = quality
+        AppPrefs.get(context.applicationContext, PREF_FILE)
+            .edit().putString(KEY_VIDEO_QUALITY, quality.name).apply()
+    }
+
+    fun savePrioritizeQuality(context: Context, prioritize: Boolean) {
+        prioritizeQualityOverCodec = prioritize
+        AppPrefs.get(context.applicationContext, PREF_FILE)
+            .edit().putBoolean(KEY_PRIORITIZE_QUALITY, prioritize).apply()
     }
 
     @Suppress("DEPRECATION")
@@ -293,16 +367,55 @@ internal fun selectBestTracks(player: Player, tracks: Tracks) {
     var builder: com.google.android.exoplayer2.trackselection.TrackSelectionParameters.Builder? = null
 
     fun ensureBuilder() = builder ?: params.buildUpon().also { builder = it }
+    fun matchesTokens(format: Format, tokens: List<String>): Boolean {
+        val signature = "${format.codecs.orEmpty()} ${format.sampleMimeType.orEmpty()}"
+        return tokens.any { signature.contains(it, ignoreCase = true) }
+    }
 
     if (params.overrides.values.none { it.type == C.TRACK_TYPE_VIDEO }) {
-        val bestVideo = tracks.groups
+        val videoCandidates = tracks.groups
             .filter { it.type == C.TRACK_TYPE_VIDEO }
             .flatMap { group -> (0 until group.length).filter { group.isTrackSupported(it) }.map { group to it } }
-            .maxWithOrNull(compareBy<Pair<Tracks.Group, Int>>(
-                { it.first.getTrackFormat(it.second).height },
-                { effectiveBitrate(it.first.getTrackFormat(it.second)) },
-                { it.first.getTrackFormat(it.second).frameRate }
-            ))
+        val preferredCodec = PlaybackPreferences.preferredVideoCodec
+        val quality = PlaybackPreferences.defaultVideoQuality
+        val prioritizeQuality = PlaybackPreferences.prioritizeQualityOverCodec
+
+        val bestVideo = if (prioritizeQuality) {
+            val comparator = if (quality == QualityChoice.AUTO) {
+                compareBy<Pair<Tracks.Group, Int>>(
+                    { it.first.getTrackFormat(it.second).height },
+                    { it.first.getTrackFormat(it.second).frameRate },
+                    { matchesTokens(it.first.getTrackFormat(it.second), preferredCodec.tokens) },
+                    { effectiveBitrate(it.first.getTrackFormat(it.second)) }
+                )
+            } else {
+                compareBy<Pair<Tracks.Group, Int>>(
+                    { -kotlin.math.abs(it.first.getTrackFormat(it.second).height - quality.height) },
+                    { it.first.getTrackFormat(it.second).height },
+                    { it.first.getTrackFormat(it.second).frameRate },
+                    { matchesTokens(it.first.getTrackFormat(it.second), preferredCodec.tokens) },
+                    { effectiveBitrate(it.first.getTrackFormat(it.second)) }
+                )
+            }
+            videoCandidates.maxWithOrNull(comparator)
+        } else {
+            val matching = videoCandidates.filter { matchesTokens(it.first.getTrackFormat(it.second), preferredCodec.tokens) }
+            val pool = matching.ifEmpty { videoCandidates }
+            if (quality == QualityChoice.AUTO) {
+                pool.maxWithOrNull(compareBy<Pair<Tracks.Group, Int>>(
+                    { it.first.getTrackFormat(it.second).height },
+                    { effectiveBitrate(it.first.getTrackFormat(it.second)) },
+                    { it.first.getTrackFormat(it.second).frameRate }
+                ))
+            } else {
+                pool.maxWithOrNull(compareBy<Pair<Tracks.Group, Int>>(
+                    { -kotlin.math.abs(it.first.getTrackFormat(it.second).height - quality.height) },
+                    { it.first.getTrackFormat(it.second).height },
+                    { effectiveBitrate(it.first.getTrackFormat(it.second)) },
+                    { it.first.getTrackFormat(it.second).frameRate }
+                ))
+            }
+        }
         if (bestVideo != null) {
             ensureBuilder()
                 .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
@@ -311,9 +424,12 @@ internal fun selectBestTracks(player: Player, tracks: Tracks) {
     }
 
     if (params.overrides.values.none { it.type == C.TRACK_TYPE_AUDIO }) {
-        val bestAudio = tracks.groups
+        val audioCandidates = tracks.groups
             .filter { it.type == C.TRACK_TYPE_AUDIO }
             .flatMap { group -> (0 until group.length).filter { group.isTrackSupported(it) }.map { group to it } }
+        val preferredAudio = PlaybackPreferences.preferredAudioCodec
+        val matchingAudio = audioCandidates.filter { matchesTokens(it.first.getTrackFormat(it.second), preferredAudio.tokens) }
+        val bestAudio = matchingAudio.ifEmpty { audioCandidates }
             .maxWithOrNull(compareBy<Pair<Tracks.Group, Int>>(
                 { effectiveBitrate(it.first.getTrackFormat(it.second)) },
                 { it.first.getTrackFormat(it.second).channelCount },

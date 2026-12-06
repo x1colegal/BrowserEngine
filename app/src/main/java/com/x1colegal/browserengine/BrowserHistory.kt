@@ -76,7 +76,9 @@ internal class BrowserHistory private constructor(private val app: Context) {
                 }
             }
             if (!clearedBeforeLoad) {
-                entries.addAll(loaded)
+                val cleaned = loaded.filterNot { it.url.contains("browserengine.exo", ignoreCase = true) }
+                entries.addAll(cleaned)
+                if (cleaned.size != loaded.size) save()
             }
         }
     }
@@ -103,7 +105,7 @@ internal class BrowserHistory private constructor(private val app: Context) {
         if (suppressedAt != null && System.currentTimeMillis() - suppressedAt <= 10_000L) return
         val uri = url.toHttpUriOrNull() ?: return
         val host = uri.httpHost?.lowercase().orEmpty()
-        if (host.isBlank()) return
+        if (host.isBlank() || host == "browserengine.exo") return
         val displayTitle = title.trim().ifBlank { host }
         val existingIndex = entries.indexOfFirst { it.type == HistoryType.SITE && it.url == url }
         if (existingIndex == 0) {

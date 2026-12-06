@@ -475,7 +475,7 @@ class MainActivity : ComponentActivity() {
 
     private fun enterVideoPip(aspect: Rational): Boolean {
         val current = browser.current
-        if (current?.media != null) return enterExoPip(current, aspect)
+        if (current?.media != null || current?.embeddedMedia?.target != null) return enterExoPip(current, aspect)
         if (Build.VERSION.SDK_INT < 26 || !supportsPip || isInPictureInPictureMode) return false
         pipAspect = aspect
         current?.updateWebPip(supportsPip, true)
@@ -483,12 +483,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun enterExoPip(tab: BrowserSession, aspectOverride: Rational? = null, deferLaunch: Boolean = false): Boolean {
-        val mediaTarget = tab.media ?: return false
+        val mediaTarget = tab.media ?: tab.embeddedMedia?.target ?: return false
         if (Build.VERSION.SDK_INT < 26 || !supportsPip || PipSessionHost.session != null || PipSessionHost.exoTabId != null) return false
         val exo = nativePlayer
+        val playing = exo?.let { it.isPlaying || it.playWhenReady } ?: false
+        if (deferLaunch && !playing) return false
         val posMs = (exo?.currentPosition?.takeIf { it > 0L } ?: tab.mediaPositionMs).coerceAtLeast(0L)
         tab.mediaPositionMs = posMs
-        val playing = exo?.let { it.isPlaying || it.playWhenReady } ?: true
         val aspect = aspectOverride ?: exo?.videoSize?.let { size ->
             if (size.width > 0 && size.height > 0) {
                 videoAspect((size.width * size.pixelWidthHeightRatio).toLong(), size.height.toLong())
@@ -499,9 +500,10 @@ class MainActivity : ComponentActivity() {
         val launchId = java.util.UUID.randomUUID().toString()
         PipSessionHost.exoTabId = tab.id
         PipSessionHost.exoLaunchId = launchId
+        PipSessionHost.exoTrackSelectionParameters = exo?.trackSelectionParameters
         PipSessionHost.onExoClosed = { closedPos, wasPlaying ->
             if (closedPos > 0L) tab.mediaPositionMs = closedPos
-            nativePlayer?.takeIf { browser.current === tab && tab.media == mediaTarget }?.let { p ->
+            nativePlayer?.takeIf { browser.current === tab && (tab.media == mediaTarget || tab.embeddedMedia?.target == mediaTarget) }?.let { p ->
                 val userResumedMain = p.playWhenReady || p.isPlaying
                 if (closedPos > 0L) p.seekTo(closedPos)
                 if (userResumedMain || wasPlaying) p.play() else p.pause()
@@ -519,7 +521,14 @@ class MainActivity : ComponentActivity() {
             putExtra("playing", playing)
         }
         fun launch(): Boolean {
-            if (PipSessionHost.exoLaunchId != launchId) return false
+            if (PipSessionHost.exoLaunchId != launchId ||
+                browser.current !== tab ||
+                tab !in browser.tabs ||
+                (tab.media != mediaTarget && tab.embeddedMedia?.target != mediaTarget)
+            ) {
+                PipSessionHost.stopExoForTab(tab.id)
+                return false
+            }
             return runCatching { appCtx.startActivity(intent); true }.getOrElse {
                 PipSessionHost.stopExoForTab(tab.id)
                 if (playing) exo?.play()
@@ -533,9 +542,20 @@ class MainActivity : ComponentActivity() {
         return launch()
     }
 
-    private fun enterCurrentVideoPip(deferLaunch: Boolean = false): Boolean {
+    private fun enterCurrentVideoPip(fromUserLeave: Boolean = false): Boolean {
         val tab = browser.current ?: return false
-        if (tab.media != null) return enterExoPip(tab, deferLaunch = deferLaunch)
+        if (tab.nativeHome || tab.url.isEmpty()) return false
+        if (tab.media != null || tab.embeddedMedia?.target != null) {
+            if (!fromUserLeave) return enterExoPip(tab, deferLaunch = false)
+            if (Build.VERSION.SDK_INT < 26 || !supportsPip || isInPictureInPictureMode) return false
+            val exo = nativePlayer ?: return false
+            if (!(exo.isPlaying || exo.playWhenReady)) return false
+            val size = exo.videoSize
+            pipAspect = if (size.width > 0 && size.height > 0) {
+                videoAspect((size.width * size.pixelWidthHeightRatio).toLong(), size.height.toLong())
+            } else Rational(16, 9)
+            return runCatching { enterPictureInPictureMode(currentPipParams()) }.getOrDefault(false)
+        }
         val eligibleWebVideo = tab.webVideoPlaying || tab.webPlaying ||
             (tab.fullscreen && tab.webVideoAspect != null)
         if (Build.VERSION.SDK_INT < 26 || !supportsPip || isInPictureInPictureMode ||
@@ -551,7 +571,7 @@ class MainActivity : ComponentActivity() {
     @RequiresApi(26)
     private fun currentPipParams(): PictureInPictureParams {
         val tab = browser.current
-        val player = nativePlayer.takeIf { tab?.media != null }
+        val player = nativePlayer.takeIf { tab?.media != null || tab?.embeddedMedia?.target != null }
         if (player != null) return pipParams(this, pipAspect, player.playWhenReady) { it.available(player) }
         val features = if (tab?.webMediaSession != null) tab.webFeatures
         else (MediaSession.Feature.PLAY or MediaSession.Feature.PAUSE)
@@ -578,7 +598,7 @@ class MainActivity : ComponentActivity() {
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         if (PipSessionHost.session != null || PipSessionHost.exoActive) return
-        enterCurrentVideoPip(deferLaunch = true)
+        enterCurrentVideoPip(fromUserLeave = true)
     }
 
     private var pipAndroidMediaSession: android.media.session.MediaSession? = null
@@ -595,7 +615,7 @@ class MainActivity : ComponentActivity() {
             setCallback(object : android.media.session.MediaSession.Callback() {
                 override fun onPlay() {
                     browser.current?.let { t ->
-                        if (t.media != null) nativePlayer?.play()
+                        if (t.media != null || t.embeddedMedia?.target != null) nativePlayer?.play()
                         else {
                             t.sendWebPipAction("play", true)
                             t.webMediaSession?.play()
@@ -605,7 +625,7 @@ class MainActivity : ComponentActivity() {
                 }
                 override fun onPause() {
                     browser.current?.let { t ->
-                        if (t.media != null) nativePlayer?.pause()
+                        if (t.media != null || t.embeddedMedia?.target != null) nativePlayer?.pause()
                         else {
                             t.sendWebPipAction("pause", false)
                             t.webMediaSession?.pause()
@@ -803,6 +823,19 @@ private data class MediaTarget(
     val playUrl: String = url
 )
 
+private data class EmbeddedMediaRect(
+    val leftRatio: Float,
+    val topRatio: Float,
+    val widthRatio: Float,
+    val heightRatio: Float,
+    val visible: Boolean
+)
+
+private data class EmbeddedMediaState(
+    val target: MediaTarget?,
+    val rect: EmbeddedMediaRect
+)
+
 private fun readEnabledCiphers(preferences: SharedPreferences): Set<TlsCipherSuite> =
     TlsCipherSuite.entries.filterTo(mutableSetOf()) {
         preferences.getBoolean(it.preference, it.enabledByDefault)
@@ -811,7 +844,7 @@ private fun readEnabledCiphers(preferences: SharedPreferences): Set<TlsCipherSui
 private sealed interface TabDestination {
     data object Home : TabDestination
     data class Page(val url: String, val failed: Boolean = false) : TabDestination
-    data class LocalHtml(val bytes: ByteArray, val label: String) : TabDestination
+    data class LocalHtml(val bytes: ByteArray, val label: String, val mimeType: String = "text/html") : TabDestination
     data class Video(val target: MediaTarget, val certificate: java.security.cert.X509Certificate?) : TabDestination
 }
 private const val LOAD_ERROR_URI = "resource://android/assets/errors/load-error.html"
@@ -961,6 +994,19 @@ private class BrowserTabs(
                 port.setDelegate(object : WebExtension.PortDelegate {
                     override fun onPortMessage(message: Any, port: WebExtension.Port) {
                         if (message !is JSONObject) return
+                        if (message.optString("action") == "open_media_document" || message.optString("event") == "open_media_document") {
+                            val mediaUrl = message.optString("url")
+                            val rawMime = message.optString("mime").substringBefore(';').trim().takeIf { it.isNotBlank() }
+                            val referer = message.optString("referer").takeIf { it.isNotBlank() }
+                            if (mediaUrl.toHttpUriOrNull() != null) {
+                                val targetTab = tabs.firstOrNull { it.matchesPendingMediaUrl(mediaUrl) } ?: current
+                                if (targetTab != null && targetTab.media == null) {
+                                    val resolvedMime = BrowserNetwork.mediaMime(mediaUrl, rawMime) ?: rawMime
+                                    targetTab.openMedia(MediaTarget(mediaUrl, resolvedMime, referer))
+                                }
+                            }
+                            return
+                        }
                         val reportUrl = message.optString("url")
                         if (reportUrl.isEmpty()) return
                         if (message.optString("http").isNotEmpty() || message.optString("tls").isNotEmpty() ||
@@ -1611,6 +1657,36 @@ private class BrowserSession(
 
     private var mediaTarget by mutableStateOf<MediaTarget?>(null)
     var mediaPositionMs by mutableLongStateOf(0L)
+    var embeddedMedia by mutableStateOf<EmbeddedMediaState?>(null)
+
+    fun updateEmbeddedMedia(payload: JSONObject) {
+        val action = payload.optString("action")
+        if (action == "clear") {
+            embeddedMedia = null
+            return
+        }
+        val rectObj = payload.optJSONObject("rect")
+        val rect = if (rectObj != null) {
+            EmbeddedMediaRect(
+                leftRatio = rectObj.optDouble("leftRatio", 0.0).toFloat(),
+                topRatio = rectObj.optDouble("topRatio", 0.0).toFloat(),
+                widthRatio = rectObj.optDouble("widthRatio", 1.0).toFloat().coerceAtLeast(0.05f),
+                heightRatio = rectObj.optDouble("heightRatio", 0.35).toFloat().coerceAtLeast(0.05f),
+                visible = rectObj.optBoolean("visible", true)
+            )
+        } else {
+            embeddedMedia?.rect ?: EmbeddedMediaRect(0f, 0.25f, 1f, 0.35f, true)
+        }
+        val mediaUrl = payload.optString("url")
+        if (mediaUrl.toHttpUriOrNull() != null) {
+            val rawMime = payload.optString("mime").takeIf { it.isNotBlank() }
+            val referer = payload.optString("referer").takeIf { it.isNotBlank() }
+            val resolvedMime = BrowserNetwork.mediaMime(mediaUrl, rawMime) ?: rawMime
+            embeddedMedia = EmbeddedMediaState(MediaTarget(mediaUrl, resolvedMime, referer), rect)
+        } else {
+            embeddedMedia = EmbeddedMediaState(embeddedMedia?.target, rect)
+        }
+    }
     var media: MediaTarget?
         get() = mediaTarget
         set(value) {
@@ -1651,9 +1727,12 @@ private class BrowserSession(
     private var attachedWebView: BrowserGeckoView? = null
     private var allowNewSession = false
     private val pendingNavigationUrls = mutableListOf<String>()
+    fun matchesPendingMediaUrl(targetUrl: String): Boolean =
+        url == targetUrl || targetUrl in pendingNavigationUrls
     private var extensionReady = false
     private var pendingUrl: String? = null
     private var pendingHtml: ByteArray? = null
+    private var pendingHtmlMime: String = "text/html"
     private var modeChangeUrl: String? = null
     private var modeTrace = 0
 
@@ -1791,6 +1870,31 @@ private class BrowserSession(
                 return result
             }
 
+            override fun onTextPrompt(
+                session: GeckoSession,
+                prompt: GeckoSession.PromptDelegate.TextPrompt
+            ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? {
+                if (prompt.message == "__be_exo__") {
+                    val payload = runCatching { JSONObject(prompt.defaultValue.orEmpty()) }.getOrNull()
+                    if (payload != null) {
+                        traceConnection("exo_handoff action=${payload.optString("action")} url=${payload.optString("url")}")
+                        if (payload.optBoolean("embedded", false) || payload.optString("action") == "rect" || payload.optString("action") == "clear") {
+                            updateEmbeddedMedia(payload)
+                        } else {
+                            val mediaUrl = payload.optString("url")
+                            val rawMime = payload.optString("mime").takeIf { it.isNotBlank() }
+                            val referer = payload.optString("referer").takeIf { it.isNotBlank() }
+                            if (mediaUrl.toHttpUriOrNull() != null && media == null) {
+                                val resolvedMime = BrowserNetwork.mediaMime(mediaUrl, rawMime) ?: rawMime
+                                openMedia(MediaTarget(mediaUrl, resolvedMime, referer))
+                            }
+                        }
+                    }
+                    return GeckoResult.fromValue(prompt.confirm(""))
+                }
+                return null
+            }
+
             override fun onFilePrompt(
                 session: GeckoSession,
                 prompt: GeckoSession.PromptDelegate.FilePrompt
@@ -1885,6 +1989,27 @@ private class BrowserSession(
                     return GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.DENY)
                 }
                 if (homeEntryActive) return GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.DENY)
+                if (request.uri.startsWith("https://browserengine.exo/")) {
+                    val payload = runCatching {
+                        val raw = Uri.parse(request.uri).getQueryParameter("p").orEmpty()
+                        JSONObject(raw)
+                    }.getOrNull()
+                    if (payload != null) {
+                        traceConnection("exo_handoff action=${payload.optString("action")} url=${payload.optString("url")}")
+                        if (payload.optBoolean("embedded", false) || payload.optString("action") == "rect" || payload.optString("action") == "clear") {
+                            updateEmbeddedMedia(payload)
+                        } else {
+                            val mediaUrl = payload.optString("url")
+                            val rawMime = payload.optString("mime").takeIf { it.isNotBlank() }
+                            val referer = payload.optString("referer").takeIf { it.isNotBlank() }
+                            if (mediaUrl.toHttpUriOrNull() != null && media == null) {
+                                val resolvedMime = BrowserNetwork.mediaMime(mediaUrl, rawMime) ?: rawMime
+                                openMedia(MediaTarget(mediaUrl, resolvedMime, referer))
+                            }
+                        }
+                    }
+                    return GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.DENY)
+                }
                 if (request.uri == bypassExternalAppUrl) {
                     bypassExternalAppUrl = null
                 } else {
@@ -2217,6 +2342,25 @@ private class BrowserSession(
                         }
                     } else if (message.optString("event") == "pull_state") {
                         atTop = message.optBoolean("atTop", true)
+                    } else if (message.optString("event") == "embedded_media") {
+                        updateEmbeddedMedia(message)
+                    } else if (message.optString("event") == "open_media_document") {
+                        val mediaUrl = message.optString("url")
+                        val rawMime = message.optString("mime").takeIf { it.isNotBlank() }
+                        val referer = message.optString("referer").takeIf { it.isNotBlank() }
+                        val fromElement = message.optBoolean("fromElement", false)
+                        if (mediaUrl.toHttpUriOrNull() != null && media == null) {
+                            val resolvedMime = BrowserNetwork.mediaMime(mediaUrl, rawMime) ?: rawMime
+                            if (!fromElement) {
+                                if (navigationHistory.canGoBack) {
+                                    session.goBack()
+                                } else {
+                                    session.stop()
+                                }
+                                replaceNextWebLocation = true
+                            }
+                            openMedia(MediaTarget(mediaUrl, resolvedMime, referer))
+                        }
                     } else if (message.optString("event") == "focused_rect") {
                         focusedInputBottomRatio = if (message.optBoolean("active", false)) {
                             message.optDouble("bottomRatio", Double.NaN)
@@ -2342,9 +2486,11 @@ private class BrowserSession(
         pendingLoadFlags = GeckoSession.LOAD_FLAGS_NONE
         pendingUrl = null
         val htmlBytes = pendingHtml
+        val htmlMime = pendingHtmlMime
         pendingHtml = null
+        pendingHtmlMime = "text/html"
         when {
-            htmlBytes != null -> session.load(GeckoSession.Loader().data(htmlBytes, "text/html"))
+            htmlBytes != null -> session.load(GeckoSession.Loader().data(htmlBytes, htmlMime))
             target != null -> session.load(GeckoSession.Loader().uri(target).flags(flags))
         }
     }
@@ -2428,6 +2574,8 @@ private class BrowserSession(
     fun close() {
         pageFrameHandler.removeCallbacksAndMessages(null)
         PipSessionHost.stopExoForTab(id)
+        embeddedMedia = null
+        mediaTarget = null
         attachedWebView = null
         clearPipSession()
         if (session.isOpen) session.close()
@@ -2538,12 +2686,58 @@ private class BrowserSession(
         openLocalUri(target)
     }
 
+    private fun detectHtmlCharset(bytes: ByteArray): java.nio.charset.Charset? {
+        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
+            return Charsets.UTF_8
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+            return Charsets.UTF_16LE
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+            return Charsets.UTF_16BE
+        }
+        val head = bytes.copyOfRange(0, minOf(bytes.size, 4096)).toString(Charsets.ISO_8859_1)
+        val metaCharset = Regex("""<meta\b[^>]*\bcharset\s*=\s*["']?\s*([A-Za-z0-9._-]+)""", RegexOption.IGNORE_CASE)
+            .find(head)?.groupValues?.get(1)
+            ?: Regex("""<meta\b[^>]*\bcontent\s*=\s*["'][^"']*?\bcharset\s*=\s*([A-Za-z0-9._-]+)""", RegexOption.IGNORE_CASE)
+                .find(head)?.groupValues?.get(1)
+            ?: Regex("""<\?xml\b[^>]*\bencoding\s*=\s*["']([A-Za-z0-9._-]+)["']""", RegexOption.IGNORE_CASE)
+                .find(head)?.groupValues?.get(1)
+        return metaCharset?.let { runCatching { java.nio.charset.Charset.forName(it) }.getOrNull() }
+    }
+
     fun openLocalHtml(bytes: ByteArray, displayLabel: String) {
-        val htmlText = bytes.toString(Charsets.UTF_8)
-        val styledBytes = if ("font-family" !in htmlText.lowercase()) {
-            ("<style>:where(html){font-family:\"Times New Roman\",Times,serif;}</style>\n" + htmlText).toByteArray(Charsets.UTF_8)
+        val declaredCharset = detectHtmlCharset(bytes)
+        val hasUtf8Bom = bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()
+        val isUtf16 = declaredCharset == Charsets.UTF_16LE || declaredCharset == Charsets.UTF_16BE
+        val preview = bytes.toString(declaredCharset ?: Charsets.ISO_8859_1)
+        val styledBytes = if (!isUtf16) {
+            val stylePrefix = if ("font-family" !in preview.lowercase()) {
+                "<style>:where(html){font-family:\"Times New Roman\",Times,serif;}</style>\n"
+            } else ""
+            val mediaScript = """<script>(function(){var l="";var o=window.fetch;if(o)window.fetch=function(u){try{var s=typeof u==="string"?u:(u&&u.url)||"";if(/\.(m3u8|mpd|mp4|webm|mkv|mp3|m4a|aac|ogg)(\?|$)/i.test(s))l=new URL(s,location.href).href;}catch(_){}return o.apply(this,arguments);};var x=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){try{var s=String(u||"");if(/\.(m3u8|mpd|mp4|webm|mkv|mp3|m4a|aac|ogg)(\?|$)/i.test(s))l=new URL(s,location.href).href;}catch(_){}return x.apply(this,arguments);};function r(e){var raw=e.currentSrc||e.src||(e.querySelector("source[src]")||{}).src||"";if(/^blob:/i.test(raw)&&l)return l;if(!raw)return"";try{var u=new URL(raw,location.href).href;return/^https?:\/\//i.test(u)?u:"";}catch(_){return"";}}function rectOf(e){var vw=window.innerWidth||document.documentElement.clientWidth||1;var vh=window.innerHeight||document.documentElement.clientHeight||1;var b=e.getBoundingClientRect();var h=b.height>4?b.height:Math.round(b.width*9/16);return{leftRatio:b.left/vw,topRatio:b.top/vh,widthRatio:b.width/vw,heightRatio:h/vh,visible:b.width>4&&h>4&&b.top+h>0&&b.top<vh};}function sendExo(p){window.prompt("__be_exo__",JSON.stringify(p));}function hideVideo(e){if(!(e instanceof HTMLVideoElement))return;if(!e.controls&&!e.hasAttribute("controls"))return;if(!e.dataset.beHidden){e.dataset.beHidden="1";e.style.opacity="0";e.style.pointerEvents="none";if(!e.style.minHeight&&e.getBoundingClientRect().height<20){e.style.aspectRatio="16/9";}sendExo({action:"rect",embedded:true,rect:rectOf(e)});if(window.ResizeObserver){new ResizeObserver(function(){sendExo({action:"rect",embedded:true,rect:rectOf(e)});}).observe(e);}}}var sent={};var origPlay=HTMLMediaElement.prototype.play;function h(e,f){if(!(e instanceof HTMLMediaElement))return false;if(!e.controls&&!e.hasAttribute("controls"))return false;hideVideo(e);if(!f&&!e.autoplay&&!e.hasAttribute("autoplay"))return false;var u=r(e);if(!u||sent[u])return false;sent[u]=1;setTimeout(function(){delete sent[u];},1000);try{e.pause();}catch(_){}var sEl=e.querySelector("source[type]");var t=(sEl&&sEl.getAttribute("type"))||"";sendExo({action:"play",embedded:true,url:u,mime:t,referer:"",rect:rectOf(e)});return true;}HTMLMediaElement.prototype.play=function(){if(h(this,true))return Promise.resolve();return origPlay.apply(this,arguments);};["play","playing"].forEach(function(ev){document.addEventListener(ev,function(ev2){h(ev2.target,true);},true);});document.addEventListener("loadedmetadata",function(ev){h(ev.target,false);},true);function scan(){document.querySelectorAll("video").forEach(function(el){hideVideo(el);h(el,false);});}document.addEventListener("DOMContentLoaded",scan,{once:true});window.addEventListener("resize",function(){var v=document.querySelector("video[data-be-hidden='1']");if(v)sendExo({action:"rect",embedded:true,rect:rectOf(v)});},{passive:true});window.addEventListener("scroll",function(){var v=document.querySelector("video[data-be-hidden='1']");if(v)sendExo({action:"rect",embedded:true,rect:rectOf(v)});},{passive:true});scan();})();</script>""" + "\n"
+            val prefix = stylePrefix.toByteArray(Charsets.US_ASCII)
+            val scriptBytes = mediaScript.toByteArray(Charsets.US_ASCII)
+            val withStyle = if (prefix.isEmpty()) {
+                bytes
+            } else if (hasUtf8Bom) {
+                bytes.copyOfRange(0, 3) + prefix + bytes.copyOfRange(3, bytes.size)
+            } else {
+                prefix + bytes
+            }
+            val bodyCloseIdx = preview.lowercase().lastIndexOf("</body>")
+            if (bodyCloseIdx >= 0) {
+                val offset = bodyCloseIdx + if (prefix.isNotEmpty()) prefix.size else 0
+                if (offset in 0..withStyle.size) {
+                    withStyle.copyOfRange(0, offset) + scriptBytes + withStyle.copyOfRange(offset, withStyle.size)
+                } else withStyle + scriptBytes
+            } else {
+                withStyle + scriptBytes
+            }
         } else bytes
-        val entry = TabDestination.LocalHtml(styledBytes, displayLabel)
+        val mimeType = declaredCharset?.let { "text/html;charset=${it.name()}" } ?: "text/html"
+        traceConnection("openLocalHtml mime=$mimeType len=${styledBytes.size}")
+        val entry = TabDestination.LocalHtml(styledBytes, displayLabel, mimeType)
         navigationHistory = navigationHistory.visitFromStartPage(TabDestination.Home, entry)
         presentWeb(entry, forward = null)
     }
@@ -2588,6 +2782,7 @@ private class BrowserSession(
         media = null
         failure = null
         security = null
+        embeddedMedia = null
         pendingUrl = null
         pendingHtml = null
         pendingLoadFlags = GeckoSession.LOAD_FLAGS_NONE
@@ -2595,6 +2790,7 @@ private class BrowserSession(
         if (entry is TabDestination.LocalHtml) {
             replaceNextWebLocation = false
             pendingHtml = entry.bytes
+            pendingHtmlMime = entry.mimeType
         } else {
             replaceNextWebLocation = true
             if (!modeChanged && forward != null && extensionReady && (entry as? TabDestination.Page)?.failed != true) {
@@ -2799,6 +2995,7 @@ private class BrowserSession(
         hasTextSelection = false
         finishHomeLoading()
         media = null
+        embeddedMedia = null
         pendingUrl = null
         pendingHtml = null
         pendingLoadFlags = GeckoSession.LOAD_FLAGS_NONE
@@ -2816,7 +3013,7 @@ private class BrowserSession(
     }
 }
 
-private enum class Screen { Browser, Settings, Theme, HttpVersions, TlsCiphers, Cookies, Connection, Certificate, Downloads, History, Weather }
+private enum class Screen { Browser, Settings, Theme, HttpVersions, TlsCiphers, Cookies, PlayerOptions, Connection, Certificate, Downloads, History, Weather }
 
 @Composable
 private fun LegacyBuildWarning(onDismiss: () -> Unit, onDismissPermanently: () -> Unit) {
@@ -2971,64 +3168,47 @@ private object AppUpdateManager {
         downloadJob?.cancel()
         state = UpdateState.Downloading(0L, -1L, 0L, -1L)
         downloadJob = scope.launch {
+            val executor = GeckoWebExecutor(BrowserRuntime.get(app))
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     val dir = app.filesDir.resolve("downloads").apply { mkdirs() }
                     val partFile = dir.resolve("browserengine-update.apk.part")
                     val targetFile = dir.resolve("browserengine-update.apk")
                     partFile.delete()
-                    var currentUrl = url
-                    var conn: java.net.HttpURLConnection? = null
-                    for (hop in 0..5) {
-                        val next = (java.net.URL(currentUrl).openConnection() as java.net.HttpURLConnection).apply {
-                            instanceFollowRedirects = false
-                            connectTimeout = 15_000
-                            readTimeout = 30_000
-                            setRequestProperty("User-Agent", BrowserNetwork.agent(false))
-                        }
-                        val code = next.responseCode
-                        if (code in 300..399) {
-                            val location = next.getHeaderField("Location")
-                            next.disconnect()
-                            if (location.isNullOrBlank()) throw java.io.IOException("Missing redirect location")
-                            currentUrl = java.net.URL(java.net.URL(currentUrl), location).toString()
-                            continue
-                        }
-                        conn = next
-                        break
+                    val request = org.mozilla.geckoview.WebRequest.Builder(url)
+                        .header("User-Agent", BrowserNetwork.agent(false))
+                        .build()
+                    val response = BrowserNetwork.fetchBlocking(executor, request, timeoutMs = 30_000L)
+                        ?: throw java.io.IOException("No response")
+                    val body = response.body ?: throw java.io.IOException("Missing response body")
+                    if (response.statusCode !in 200..299) {
+                        runCatching { body.close() }
+                        throw java.io.IOException("HTTP ${response.statusCode}")
                     }
-                    val active = conn ?: throw java.io.IOException("Too many redirects")
-                    try {
-                        if (active.responseCode !in 200..299) {
-                            throw java.io.IOException("HTTP ${active.responseCode}")
-                        }
-                        val total = active.contentLengthLong
-                        val startedAt = android.os.SystemClock.uptimeMillis()
-                        var lastUiUpdate = 0L
-                        var downloaded = 0L
-                        active.inputStream.use { input ->
-                            partFile.outputStream().use { output ->
-                                val buf = ByteArray(32 * 1024)
-                                while (true) {
-                                    val n = input.read(buf)
-                                    if (n < 0) break
-                                    output.write(buf, 0, n)
-                                    downloaded += n
-                                    val now = android.os.SystemClock.uptimeMillis()
-                                    if (now - lastUiUpdate >= 200L) {
-                                        lastUiUpdate = now
-                                        val elapsedMs = (now - startedAt).coerceAtLeast(1L)
-                                        val speed = downloaded * 1000L / elapsedMs
-                                        val eta = if (total > downloaded && speed > 0L) (total - downloaded) / speed else -1L
-                                        withContext(Dispatchers.Main.immediate) {
-                                            state = UpdateState.Downloading(downloaded, total, speed, eta)
-                                        }
+                    val total = response.header("Content-Length")?.trim()?.toLongOrNull()?.takeIf { it > 0L } ?: -1L
+                    val startedAt = android.os.SystemClock.uptimeMillis()
+                    var lastUiUpdate = 0L
+                    var downloaded = 0L
+                    body.use { input ->
+                        partFile.outputStream().use { output ->
+                            val buf = ByteArray(32 * 1024)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                output.write(buf, 0, n)
+                                downloaded += n
+                                val now = android.os.SystemClock.uptimeMillis()
+                                if (now - lastUiUpdate >= 200L) {
+                                    lastUiUpdate = now
+                                    val elapsedMs = (now - startedAt).coerceAtLeast(1L)
+                                    val speed = downloaded * 1000L / elapsedMs
+                                    val eta = if (total > downloaded && speed > 0L) (total - downloaded) / speed else -1L
+                                    withContext(Dispatchers.Main.immediate) {
+                                        state = UpdateState.Downloading(downloaded, total, speed, eta)
                                     }
                                 }
                             }
                         }
-                    } finally {
-                        active.disconnect()
                     }
                     if (targetFile.exists()) targetFile.delete()
                     if (!partFile.renameTo(targetFile)) {
@@ -3624,7 +3804,7 @@ private fun BrowserContent(
                 keyboardController?.hide()
                 findInPage = false
             }
-            screen == Screen.Theme || screen == Screen.HttpVersions || screen == Screen.TlsCiphers || screen == Screen.Cookies -> screen = Screen.Settings
+            screen == Screen.Theme || screen == Screen.HttpVersions || screen == Screen.TlsCiphers || screen == Screen.Cookies || screen == Screen.PlayerOptions -> screen = Screen.Settings
             screen == Screen.Certificate -> screen = Screen.Connection
             screen != Screen.Browser -> screen = Screen.Browser
             browser.hasBackEntry -> browser.moveInHistory(forward = false)
@@ -3715,6 +3895,7 @@ private fun BrowserContent(
                     Screen.HttpVersions -> "HTTP versions"
                     Screen.TlsCiphers -> "TLS cipher suites"
                     Screen.Cookies -> "Cookies"
+                    Screen.PlayerOptions -> "Player Options"
                     Screen.Downloads -> "Downloads"
                     Screen.History -> "History"
                     Screen.Certificate -> "Certificate Details"
@@ -3916,9 +4097,10 @@ private fun BrowserContent(
             }
         }
         val isSettingsScreen = screen in setOf(
-            Screen.Settings, Screen.Theme, Screen.HttpVersions, Screen.TlsCiphers, Screen.Cookies
+            Screen.Settings, Screen.Theme, Screen.HttpVersions, Screen.TlsCiphers, Screen.Cookies, Screen.PlayerOptions
         )
         val resizeForIme = screen != Screen.Browser || browser.nativeHome || media != null
+        var geckoWidthPx by remember { mutableStateOf(0) }
         var geckoHeightPx by remember { mutableStateOf(0) }
         val panPadPx = with(density) { 12.dp.toPx() }
         Box(
@@ -3926,7 +4108,10 @@ private fun BrowserContent(
                 .padding(padding)
                 .windowInsetsPadding(WindowInsets.navigationBars)
                 .clipToBounds()
-                .onSizeChanged { geckoHeightPx = it.height }
+                .onSizeChanged {
+                    geckoWidthPx = it.width
+                    geckoHeightPx = it.height
+                }
                 .pointerInput(addressFocused, imeVisible) {
                 if (!addressFocused || imeVisible) return@pointerInput
                 awaitPointerEventScope {
@@ -4166,6 +4351,50 @@ private fun BrowserContent(
                             }
                         }
                     )
+                    val embedded = browser.embeddedMedia
+                    if (embedded != null && !isSettingsScreen &&
+                        !browser.nativeHome && browser.url.isNotEmpty() && browser.failure == null &&
+                        geckoWidthPx > 0 && geckoHeightPx > 0
+                    ) {
+                        val expandEmbedded = inPip || (nativeFullscreen && screen == Screen.Browser)
+                        val showEmbedded = expandEmbedded || (screen == Screen.Browser && embedded.rect.visible)
+                        val widthDp = with(density) { (embedded.rect.widthRatio * geckoWidthPx).coerceAtLeast(1f).toDp() }
+                        val heightDp = with(density) { (embedded.rect.heightRatio * geckoHeightPx).coerceAtLeast(1f).toDp() }
+                        val offsetX = if (showEmbedded) kotlin.math.round(embedded.rect.leftRatio * geckoWidthPx).toInt() else -20_000
+                        val offsetY = if (showEmbedded) kotlin.math.round(embedded.rect.topRatio * geckoHeightPx - animatedPanY).toInt() else -20_000
+                        val embeddedModifier = Modifier
+                            .offset { androidx.compose.ui.unit.IntOffset(offsetX, offsetY) }
+                            .width(widthDp)
+                            .height(heightDp)
+                            .zIndex(if (showEmbedded) 5f else -1f)
+                        val embeddedTarget = embedded.target
+                        if (embeddedTarget == null) {
+                            if (showEmbedded) Box(embeddedModifier.background(Color.Black))
+                        } else {
+                            key(browser.id, embeddedTarget) {
+                                VideoPlayer(
+                                    target = embeddedTarget,
+                                    desktop = browser.desktop,
+                                    executor = tabs.executor,
+                                    lifecycleOwner = lifecycleOwner,
+                                    supportsPip = supportsPip,
+                                    inPip = inPip,
+                                    fullscreen = nativeFullscreen && screen == Screen.Browser,
+                                    enterPip = enterPip,
+                                    toggleFullscreen = { nativeFullscreen = !nativeFullscreen },
+                                    onNativePlayer = onNativePlayer,
+                                    initialPositionMs = browser.mediaPositionMs,
+                                    onPositionChanged = { browser.mediaPositionMs = it },
+                                    onMediaCertificate = browser::updateMediaCertificate,
+                                    modifier = if (expandEmbedded) {
+                                        Modifier.fillMaxSize().zIndex(6f)
+                                    } else {
+                                        embeddedModifier
+                                    }
+                                )
+                            }
+                        }
+                    }
                     }
                 }
             }
@@ -4185,6 +4414,7 @@ private fun BrowserContent(
                 }
                 screen == Screen.TlsCiphers -> CipherSettings(tabs)
                 screen == Screen.Cookies -> CookieSettings(tabs)
+                screen == Screen.PlayerOptions -> PlayerOptionsSettings(LocalContext.current)
                 screen == Screen.HttpVersions -> Column {
                     ListItem(
                         headlineContent = { Text("HTTP/1.1") },
@@ -4288,6 +4518,13 @@ private fun BrowserContent(
                         modifier = Modifier.clickable { screen = Screen.Cookies }
                     )
                     ListItem(
+                        headlineContent = { Text("Player Options") },
+                        supportingContent = { Text("Preferred codecs, default quality, and HW/SW decoders") },
+                        leadingContent = { Icon(Icons.Default.PlayArrow, null) },
+                        modifier = Modifier.clickable { screen = Screen.PlayerOptions }
+                    )
+                    ServerExperimentSettings(activeExperiments)
+                    ListItem(
                         headlineContent = { Text("Disable website cache") },
                         supportingContent = {
                             Text(if (tabs.cacheChangePending) "Restart BrowserEngine to apply this change."
@@ -4310,24 +4547,14 @@ private fun BrowserContent(
                         },
                         trailingContent = { Switch(tabs.openExternalAppsDirectly, tabs::updateOpenExternalAppsDirectly) }
                     )
-                    var videoDecoderMode by remember { mutableStateOf(PlaybackPreferences.videoDecoderMode) }
-                    var audioDecoderMode by remember { mutableStateOf(PlaybackPreferences.audioDecoderMode) }
-                    DecoderChoiceSection("Video decoder", DecoderMode.entries, videoDecoderMode, { it.label }) {
-                        videoDecoderMode = it
-                        PlaybackPreferences.saveVideo(settingsContext, it)
-                    }
-                    DecoderChoiceSection("Audio decoder", DecoderMode.entries, audioDecoderMode, { it.label }) {
-                        audioDecoderMode = it
-                        PlaybackPreferences.saveAudio(settingsContext, it)
-                    }
-                    ServerExperimentSettings(activeExperiments)
                     val geckoVersion = remember {
                         GeckoSession.getDefaultUserAgent().substringAfter("rv:", "").substringBefore(")")
                             .ifBlank { BuildConfig.GECKOVIEW_MAJOR }
                             .removeSuffix(".0")
                     }
+                    val aboutContext = LocalContext.current
                     ListItem(headlineContent = { Text("About BrowserEngine") },
-                        supportingContent = { Text("Version ${BuildConfig.VERSION_NAME} · GeckoView $geckoVersion") })
+                        supportingContent = { Text("Version ${manifestVersionName(aboutContext)} · GeckoView $geckoVersion") })
                 }
                 screen == Screen.Connection -> Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     ConnectionScreen(
@@ -5112,7 +5339,8 @@ private fun CertificateName(cn: String, o: String, ou: String) {
     onNativePlayer: (Player?) -> Unit,
     initialPositionMs: Long = 0L,
     onPositionChanged: (Long) -> Unit = {},
-    onMediaCertificate: (String, java.security.cert.X509Certificate?) -> Unit = { _, _ -> }
+    onMediaCertificate: (String, java.security.cert.X509Certificate?) -> Unit = { _, _ -> },
+    modifier: Modifier = Modifier.fillMaxSize()
 ) {
     val context = LocalContext.current
     val lifecycle = lifecycleOwner.lifecycle
@@ -5200,8 +5428,8 @@ private fun CertificateName(cn: String, o: String, ou: String) {
             player.release()
         }
     }
-    Box(Modifier.fillMaxSize()) {
-        val exoInPip = PipSessionHost.exoActive
+    Box(modifier.background(Color.Black)) {
+        val exoInPip = PipSessionHost.exoActive && PipSessionHost.inPipMode
         AndroidView(
             factory = { viewContext ->
                 (LayoutInflater.from(viewContext).inflate(R.layout.browser_video_player, null) as PlayerView).apply {
@@ -5482,6 +5710,51 @@ private fun HistoryList(history: BrowserHistory, onOpen: (String) -> Unit) {
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun PlayerOptionsSettings(context: android.content.Context) {
+    var preferredVideoCodec by remember { mutableStateOf(PlaybackPreferences.preferredVideoCodec) }
+    var preferredAudioCodec by remember { mutableStateOf(PlaybackPreferences.preferredAudioCodec) }
+    var defaultVideoQuality by remember { mutableStateOf(PlaybackPreferences.defaultVideoQuality) }
+    var prioritizeQuality by remember { mutableStateOf(PlaybackPreferences.prioritizeQualityOverCodec) }
+    var videoDecoderMode by remember { mutableStateOf(PlaybackPreferences.videoDecoderMode) }
+    var audioDecoderMode by remember { mutableStateOf(PlaybackPreferences.audioDecoderMode) }
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
+        DecoderChoiceSection("Preferred video codec", CodecChoice.entries, preferredVideoCodec, { it.label }) {
+            preferredVideoCodec = it
+            PlaybackPreferences.saveVideoCodec(context, it)
+        }
+        DecoderChoiceSection("Preferred audio codec", AudioCodecChoice.entries, preferredAudioCodec, { it.label }) {
+            preferredAudioCodec = it
+            PlaybackPreferences.saveAudioCodec(context, it)
+        }
+        DecoderChoiceSection("Default video quality", QualityChoice.entries, defaultVideoQuality, { it.label }) {
+            defaultVideoQuality = it
+            PlaybackPreferences.saveDefaultQuality(context, it)
+        }
+        ListItem(
+            headlineContent = { Text("Prioritize video quality over preferred codec") },
+            supportingContent = {
+                Text("Select a higher-quality variant in another codec when the preferred codec only has lower quality")
+            },
+            trailingContent = {
+                Switch(prioritizeQuality, {
+                    prioritizeQuality = it
+                    PlaybackPreferences.savePrioritizeQuality(context, it)
+                })
+            }
+        )
+        DecoderChoiceSection("Video decoder", DecoderMode.entries, videoDecoderMode, { it.label }) {
+            videoDecoderMode = it
+            PlaybackPreferences.saveVideo(context, it)
+        }
+        DecoderChoiceSection("Audio decoder", DecoderMode.entries, audioDecoderMode, { it.label }) {
+            audioDecoderMode = it
+            PlaybackPreferences.saveAudio(context, it)
         }
     }
 }

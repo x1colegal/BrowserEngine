@@ -37,6 +37,9 @@ browser.webRequest.onBeforeSendHeaders.addListener(request => {
   details.requestUserAgent = request.requestHeaders?.find(
     header => header.name.toLowerCase() === "user-agent"
   )?.value || "";
+  details.referer = request.requestHeaders?.find(
+    header => header.name.toLowerCase() === "referer"
+  )?.value || "";
 }, pageRequests, ["requestHeaders"]);
 
 function recordPeer(details, request) {
@@ -60,6 +63,28 @@ browser.webRequest.onHeadersReceived.addListener(async request => {
     details = {id: request.requestId, url: request.url, stages: ["before"], redirects: 0};
     connections.set(request.tabId, details);
   }
+  const headerValue = name => request.responseHeaders?.find(
+    h => h.name.toLowerCase() === name
+  )?.value || "";
+  const contentType = headerValue("content-type").split(";")[0].trim().toLowerCase();
+  const contentDisposition = headerValue("content-disposition").split(";")[0].trim().toLowerCase();
+  const isMediaDoc = request.statusCode >= 200 && request.statusCode < 300 &&
+    contentDisposition !== "attachment" &&
+    (/^(video|audio)\//.test(contentType) ||
+     contentType === "application/vnd.apple.mpegurl" ||
+     contentType === "application/x-mpegurl" ||
+     contentType === "application/dash+xml");
+  if (isMediaDoc) {
+    try {
+      mediaPort?.postMessage({
+        action: "open_media_document",
+        url: request.url,
+        mime: contentType,
+        referer: details.referer || request.originUrl || request.documentUrl || ""
+      });
+    } catch (_) {}
+    return {cancel: true};
+  }
   recordPeer(details, request);
   (details.stages ||= []).push("headers");
   details.ready = browser.webRequest.getSecurityInfo(request.requestId).catch(() => null).then(info => {
@@ -76,7 +101,7 @@ browser.webRequest.onHeadersReceived.addListener(async request => {
     return details;
   });
   await details.ready;
-}, pageRequests, ["blocking"]);
+}, pageRequests, ["blocking", "responseHeaders"]);
 
 browser.webRequest.onBeforeRedirect.addListener(request => {
   const details = connections.get(request.tabId);

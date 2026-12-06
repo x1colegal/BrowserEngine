@@ -1,5 +1,15 @@
 # Changelog
 
+## 5.7
+
+- Download in-app APK updates using `GeckoWebExecutor` (`BrowserNetwork.fetchBlocking`) instead of Android's `HttpURLConnection`, so updates use Gecko's HTTP/TLS stack.
+- Add `Player Options` submenu in Settings with preferred video codec (`AVC`, `HEVC`, `AV1`, `VP9`, `VP8`, `MPEG-4`, `Theora`, `H.263`), preferred audio codec (`MP4A / AAC`, `Opus`, `Vorbis`, `MP3`, `FLAC`, `AC-3`, `E-AC-3`, `PCM`), default video quality (`Auto`, `2160p`–`360p`), and `Prioritize video quality over preferred codec` toggle (matching MaterialYT), and move Video/Audio HW/SW decoder selectors into `Player Options`.
+- Forward ExoPlayer `trackSelectionParameters` (selected video/audio codecs & tracks, subtitles, disabled track types) into `PipActivity` so PiP mirrors the main player's track configuration.
+- Intercept standalone Gecko `video/*` and `audio/*` media documents in `inspect.js` (`webRequest.onHeadersReceived`) and embed the full `VideoPlayer` in place of browser-default `<video controls>` elements (via `media-intercept.js` and `openLocalHtml` `PromptDelegate` handoff) without interfering with custom web players.
+- Keep embedded `VideoPlayer` alive across Connection Info / Certificate screens, clear `embeddedMedia` on `showHome` / `close`, purge/ignore `browserengine.exo` in `BrowserHistory`, reorder `Settings` so non-toggle items appear above switches, and enter PiP directly on `MainActivity` during `onUserLeaveHint` to avoid Android 16 `BAL_BLOCK` and Recents PiP artifacts.
+- Include `fixed`/`sticky` composer bar bounds and delayed `focusin` layout updates in `page.js` `reportFocusedRect` so bottom chat inputs (such as Google AI Mode) pan cleanly above the keyboard.
+- Preserve original byte encoding in `openLocalHtml` and pass the declared HTML `charset` (e.g. `windows-1252` / `cp1252`, `iso-8859-1`, BOM) to `GeckoSession.Loader().data(...)` instead of decoding/re-encoding as UTF-8.
+
 ## 5.6
 
 - Fix pull-to-refresh indicator staying stuck on screen after refresh completes by calling `webPullState.animateToHidden()` when `pullRefreshing` clears and waiting on `browser.progress >= 100 || browser.failure != null` via `snapshotFlow`, and keep `NativeHomeScreen`'s pull-to-refresh indicator mounted using `Modifier.pullToRefresh(..., enabled = ...)` so it animates out normally when backoff occurs.

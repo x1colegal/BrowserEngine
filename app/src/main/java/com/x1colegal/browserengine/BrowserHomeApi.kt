@@ -1,7 +1,9 @@
 package com.x1colegal.browserengine
 
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.LruCache
@@ -68,6 +70,16 @@ private fun waitUntilBackoffExpires(
     }
 }
 
+internal fun manifestVersionName(context: Context): String = runCatching {
+    val pkg = context.packageName
+    if (Build.VERSION.SDK_INT >= 33) {
+        context.packageManager.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0)).versionName
+    } else {
+        @Suppress("DEPRECATION")
+        context.packageManager.getPackageInfo(pkg, 0).versionName
+    }
+}.getOrNull()?.takeIf { it.isNotBlank() } ?: BuildConfig.VERSION_NAME
+
 private fun apiRequest(
     context: Context,
     executor: GeckoWebExecutor,
@@ -93,7 +105,7 @@ private fun apiRequest(
             .header("User-Agent", BrowserNetwork.agent(false))
         headers.forEach { (key, value) -> request.header(key, value) }
         if (body != null) {
-            val payload = JSONObject(body.toString()).put("clientVersion", BuildConfig.VERSION_NAME)
+            val payload = JSONObject(body.toString()).put("clientVersion", manifestVersionName(context))
             val bytes = payload.toString(2).toByteArray(CP1252)
             request.method("POST")
                 .header("Content-Type", "application/json; charset=windows-1252")
@@ -401,7 +413,7 @@ internal class HomeSessionClient(
             val bytes = JSONObject()
                 .put("id", session.id)
                 .put("token", session.token)
-                .put("clientVersion", BuildConfig.VERSION_NAME)
+                .put("clientVersion", manifestVersionName(appContext))
                 .toString(2)
                 .toByteArray(CP1252)
             val request = WebRequest.Builder(url)
@@ -482,21 +494,21 @@ internal object ServerExperiments {
     fun preferences(context: Context) = AppPrefs.get(context, "server_experiments")
 
     fun isDiscontinued(context: Context): Boolean =
-        preferences(context).getString(DISCONTINUED_VERSION, null) == BuildConfig.VERSION_NAME
+        preferences(context).getString(DISCONTINUED_VERSION, null) == manifestVersionName(context)
 
     fun isDeprecated(context: Context): Boolean =
         !isDiscontinued(context) &&
-            preferences(context).getString(DEPRECATED_VERSION, null) == BuildConfig.VERSION_NAME
+            preferences(context).getString(DEPRECATED_VERSION, null) == manifestVersionName(context)
 
     fun shouldShowDeprecatedPrompt(context: Context): Boolean {
         if (!isDeprecated(context)) return false
         val settings = preferences(context)
         if (settings.getBoolean(SUPPRESS_DEPRECATED_FOREVER, false)) return false
-        return settings.getString(SUPPRESS_DEPRECATED_VERSION, null) != BuildConfig.VERSION_NAME
+        return settings.getString(SUPPRESS_DEPRECATED_VERSION, null) != manifestVersionName(context)
     }
 
     fun suppressDeprecatedForCurrentVersion(context: Context) {
-        preferences(context).edit().putString(SUPPRESS_DEPRECATED_VERSION, BuildConfig.VERSION_NAME).apply()
+        preferences(context).edit().putString(SUPPRESS_DEPRECATED_VERSION, manifestVersionName(context)).apply()
     }
 
     fun suppressDeprecatedForever(context: Context) {
@@ -518,8 +530,9 @@ internal object ServerExperiments {
                 editor.putString(MODERN_LINK, it)
             }
         }
+        val currentVersion = manifestVersionName(context)
         if (statusCode == 469) {
-            editor.putString(DISCONTINUED_VERSION, BuildConfig.VERSION_NAME)
+            editor.putString(DISCONTINUED_VERSION, currentVersion)
                 .remove(DEPRECATED_VERSION)
                 .apply()
             return
@@ -527,7 +540,7 @@ internal object ServerExperiments {
         if (json != null) {
             editor.remove(DISCONTINUED_VERSION)
             if (json.optBoolean("version_deprecated", false)) {
-                editor.putString(DEPRECATED_VERSION, BuildConfig.VERSION_NAME)
+                editor.putString(DEPRECATED_VERSION, currentVersion)
             } else {
                 editor.remove(DEPRECATED_VERSION)
             }
