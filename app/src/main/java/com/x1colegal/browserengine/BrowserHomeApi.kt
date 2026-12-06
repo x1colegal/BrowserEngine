@@ -117,8 +117,25 @@ private fun apiRequest(
             continue
         }
         if (response.statusCode !in 200..299) {
-            input?.close()
-            if (response.statusCode == 469) ServerExperiments.recordVersionResponse(context, 469)
+            val parsedError = if (response.statusCode == 469 && input != null) {
+                runCatching {
+                    input.use { stream ->
+                        val result = ByteArrayOutputStream()
+                        val chunk = ByteArray(4096)
+                        while (true) {
+                            val count = stream.read(chunk)
+                            if (count < 0) break
+                            if (result.size() + count > 64 * 1024) break
+                            result.write(chunk, 0, count)
+                        }
+                        JSONObject(String(result.toByteArray(), CP1252))
+                    }
+                }.getOrNull()
+            } else {
+                input?.close()
+                null
+            }
+            if (response.statusCode == 469) ServerExperiments.recordVersionResponse(context, 469, parsedError)
             throw ApiStatus(response.statusCode)
         }
         val json = (input ?: throw IOException("Missing BrowserEngine API response body")).use {
@@ -457,6 +474,8 @@ internal object ServerExperiments {
     const val DEPRECATED_VERSION = "deprecated_version"
     private const val SUPPRESS_DEPRECATED_FOREVER = "suppress_deprecated_forever"
     private const val SUPPRESS_DEPRECATED_VERSION = "suppress_deprecated_version"
+    private const val LEGACY_LINK = "legacy_link"
+    private const val MODERN_LINK = "modern_link"
     private const val CHECK_INTERVAL_MINUTES = 30L
     private val fetchLock = Any()
 
@@ -484,8 +503,21 @@ internal object ServerExperiments {
         preferences(context).edit().putBoolean(SUPPRESS_DEPRECATED_FOREVER, true).apply()
     }
 
+    internal fun updateApkUrl(context: Context): String? {
+        val key = if (BuildConfig.FLAVOR == "legacy") LEGACY_LINK else MODERN_LINK
+        return preferences(context).getString(key, null)?.trim()?.takeIf { it.toHttpUriOrNull() != null }
+    }
+
     internal fun recordVersionResponse(context: Context, statusCode: Int, json: JSONObject? = null) {
         val editor = preferences(context).edit()
+        if (json != null) {
+            json.optString(LEGACY_LINK).trim().takeIf { it.toHttpUriOrNull() != null }?.let {
+                editor.putString(LEGACY_LINK, it)
+            }
+            json.optString(MODERN_LINK).trim().takeIf { it.toHttpUriOrNull() != null }?.let {
+                editor.putString(MODERN_LINK, it)
+            }
+        }
         if (statusCode == 469) {
             editor.putString(DISCONTINUED_VERSION, BuildConfig.VERSION_NAME)
                 .remove(DEPRECATED_VERSION)

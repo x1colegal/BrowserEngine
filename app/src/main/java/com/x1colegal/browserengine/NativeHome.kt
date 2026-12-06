@@ -55,7 +55,9 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WaterDrop
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.*
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.pullToRefresh
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -323,6 +325,7 @@ internal fun JSONObject.homeSections(useDynamicTabs: Boolean = false): List<Home
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun NativeHomeScreen(
     sections: List<HomeSection>?,
@@ -493,18 +496,23 @@ internal fun NativeHomeScreen(
     }
 
     @OptIn(ExperimentalMaterial3Api::class)
-    if (pullToRefreshEnabled && (reloading || (!loading && backoffSeconds <= 0))) {
-        PullToRefreshBox(
+    val homePullState = rememberPullToRefreshState()
+    Box(
+        Modifier.fillMaxSize().pullToRefresh(
             isRefreshing = reloading,
-            onRefresh = onReload,
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.TopCenter
-        ) {
-            feedContent()
-        }
-    } else {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-            feedContent()
+            state = homePullState,
+            enabled = pullToRefreshEnabled && !loading && backoffSeconds <= 0,
+            onRefresh = onReload
+        ),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        feedContent()
+        if (pullToRefreshEnabled) {
+            PullToRefreshDefaults.Indicator(
+                state = homePullState,
+                isRefreshing = reloading,
+                modifier = Modifier.align(Alignment.TopCenter)
+            )
         }
     }
 
@@ -1281,9 +1289,13 @@ private fun PinnedSitesGrid(
     executor: GeckoWebExecutor
 ) {
     val context = LocalContext.current.applicationContext
-    var sites by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var sites by remember { mutableStateOf(cachedPinnedSites ?: emptyList()) }
     LaunchedEffect(Unit) {
-        sites = withContext(Dispatchers.IO) { loadPinnedSites(context) }
+        if (cachedPinnedSites == null) {
+            val loaded = withContext(Dispatchers.IO) { loadPinnedSites(context) }
+            cachedPinnedSites = loaded
+            sites = loaded
+        }
     }
     var editingIndex by remember { mutableStateOf<Int?>(null) }
     var menuIndex by remember { mutableStateOf<Int?>(null) }
@@ -1603,6 +1615,8 @@ private fun PinnedSitesGrid(
     }
 }
 
+private var cachedPinnedSites: List<Pair<String, String>>? = null
+
 private fun loadPinnedSites(context: Context): List<Pair<String, String>> {
     val raw = AppPrefs.get(context, "pinned_sites").getString("items", null) ?: return emptyList()
     val array = runCatching { org.json.JSONArray(raw) }.getOrNull() ?: return emptyList()
@@ -1611,10 +1625,11 @@ private fun loadPinnedSites(context: Context): List<Pair<String, String>> {
         val url = obj.optString("url").trim()
         val name = obj.optString("name").trim()
         if (url.isNotEmpty() && name.isNotEmpty()) url to name else null
-    }
+    }.also { cachedPinnedSites = it }
 }
 
 private fun savePinnedSites(context: Context, sites: List<Pair<String, String>>) {
+    cachedPinnedSites = sites
     val array = org.json.JSONArray()
     for ((url, name) in sites) {
         array.put(JSONObject().put("url", url).put("name", name))

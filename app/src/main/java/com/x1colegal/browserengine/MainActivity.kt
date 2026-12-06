@@ -122,7 +122,11 @@ import com.google.android.exoplayer2.Tracks
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import android.provider.Settings
+import androidx.core.content.FileProvider
+import java.io.File
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.google.android.exoplayer2.MediaItem
@@ -270,7 +274,6 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             handleExternalIntent(intent)
         }
-        WindowCompat.setDecorFitsSystemWindows(window, false)
         applyStatusBarTheme(browser.dark)
         setContent {
             val dark = browser.dark
@@ -405,6 +408,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        Looper.getMainLooper().thread.name = packageName.takeLast(15)
+        AppUpdateManager.onResume(this)
         if (Build.VERSION.SDK_INT >= 24 && pictureInPicture != isInPictureInPictureMode) {
             pictureInPicture = isInPictureInPictureMode
         }
@@ -758,6 +763,13 @@ internal object BrowserRuntime {
             it.setAutocompleteStorageDelegate(PasswordManager.createStorageDelegate(app))
             GeckoNetworkChangeMonitor.start(app, it)
             runtime = it
+            val mainHandler = Handler(Looper.getMainLooper())
+            val commName = app.packageName.takeLast(15)
+            val restoreProcessName = Runnable { Looper.getMainLooper().thread.name = commName }
+            restoreProcessName.run()
+            mainHandler.post(restoreProcessName)
+            mainHandler.postDelayed(restoreProcessName, 1_500L)
+            mainHandler.postDelayed(restoreProcessName, 4_000L)
         }
     }
 }
@@ -1528,6 +1540,8 @@ private class BrowserSession(
     private var pageCertificate by mutableStateOf<GeckoSession.ProgressDelegate.SecurityInformation?>(null)
     private var mediaCertificate by mutableStateOf<Pair<String, java.security.cert.X509Certificate>?>(null)
     private var rejectedCertificate by mutableStateOf<Pair<String, java.security.cert.X509Certificate>?>(null)
+    var untrustedCertificateScreen by mutableStateOf(false)
+        private set
     private var lastAcceptedCertificate by mutableStateOf<Pair<String, java.security.cert.X509Certificate>?>(null)
     val certificateRejected get() = rejectedCertificate?.first == displayUrl.substringBefore('#')
     val certificate get(): java.security.cert.X509Certificate? {
@@ -1539,7 +1553,7 @@ private class BrowserSession(
                 ?: lastAcceptedCertificate?.takeIf { it.first == currentHost }?.second
         }
         return pageCertificate?.takeIf {
-            (it.origin?.toHttpUriOrNull()?.httpHost ?: it.host).orEmpty().normalizedHost() == currentHost
+            (it.origin?.toHttpUriOrNull()?.httpHost ?: (it.host as String?)).orEmpty().normalizedHost() == currentHost
         }?.certificate
             ?: lastAcceptedCertificate?.takeIf { it.first == currentHost }?.second
     }
@@ -1975,6 +1989,7 @@ private class BrowserSession(
                 security = null
                 return when (error.code) {
                     WebRequestError.ERROR_SECURITY_BAD_CERT, WebRequestError.ERROR_BAD_HSTS_CERT -> {
+                        untrustedCertificateScreen = true
                         val query = if (error.code == WebRequestError.ERROR_BAD_HSTS_CERT) "?hsts" else ""
                         val page = if (useCustomCertificateWarning()) "certificate-warning.html" else "certificate.html"
                         GeckoResult.fromValue("resource://android/assets/errors/$page$query")
@@ -2011,6 +2026,7 @@ private class BrowserSession(
                     if (url == ignoredPreviousLocation && current?.url != url) return
                     if (current?.failed == true && current.url == url) replaceNextWebLocation = true
                     rejectedCertificate = null
+                    untrustedCertificateScreen = false
                     modePageStarted = true
                     attachedWebView?.resetContextPress()
                     downloadChoice = null
@@ -2566,6 +2582,7 @@ private class BrowserSession(
         firstDesktopPage = null
         pageCertificate = null
         rejectedCertificate = null
+        untrustedCertificateScreen = false
         homeEntryActive = false
         nativeHome = false
         media = null
@@ -2790,6 +2807,7 @@ private class BrowserSession(
         modeChangeUrl = null
         pageCertificate = null
         rejectedCertificate = null
+        untrustedCertificateScreen = false
         url = ""
         title = ""
         thumbnail = null
@@ -2865,21 +2883,247 @@ private fun UpdateRequiredScreen() {
                 modifier = Modifier.widthIn(max = 320.dp)
             )
             Spacer(Modifier.weight(0.65f))
-            Button(
-                onClick = {
-                    val intent = Intent(
-                        Intent.ACTION_VIEW,
-                        Uri.parse("https://github.com/x1colegal/BrowserEngine/releases")
+            val apkUrl = remember { ServerExperiments.updateApkUrl(context) }
+            val updateState = AppUpdateManager.state
+            when (updateState) {
+                is UpdateState.Downloading -> {
+                    UpdateDownloadProgress(
+                        state = updateState,
+                        modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().padding(bottom = 36.dp),
+                        onCancel = AppUpdateManager::cancel
                     )
-                    runCatching { context.startActivity(intent) }
-                },
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .padding(bottom = 36.dp)
-                    .height(48.dp)
-                    .widthIn(min = 160.dp)
-            ) {
-                Text("Update", fontWeight = FontWeight.SemiBold, letterSpacing = 0.4.sp)
+                }
+                is UpdateState.ReadyToInstall -> {
+                    Column(
+                        modifier = Modifier.padding(bottom = 36.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { AppUpdateManager.installOrRequestPermission(context) },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.height(48.dp).widthIn(min = 160.dp)
+                        ) {
+                            Text("Install update", fontWeight = FontWeight.SemiBold, letterSpacing = 0.4.sp)
+                        }
+                    }
+                }
+                else -> {
+                    Column(
+                        modifier = Modifier.padding(bottom = 36.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (updateState is UpdateState.Error) {
+                            Text(
+                                text = updateState.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.error,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                if (apkUrl != null) {
+                                    AppUpdateManager.startDownload(context, apkUrl)
+                                } else {
+                                    val intent = Intent(
+                                        Intent.ACTION_VIEW,
+                                        Uri.parse("https://github.com/x1colegal/BrowserEngine/releases")
+                                    )
+                                    runCatching { context.startActivity(intent) }
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.height(48.dp).widthIn(min = 160.dp)
+                        ) {
+                            Text("Update", fontWeight = FontWeight.SemiBold, letterSpacing = 0.4.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private sealed interface UpdateState {
+    data object Idle : UpdateState
+    data class Downloading(
+        val bytesDownloaded: Long,
+        val totalBytes: Long,
+        val speedBytesPerSec: Long,
+        val etaSeconds: Long
+    ) : UpdateState
+    data object ReadyToInstall : UpdateState
+    data class Error(val message: String) : UpdateState
+}
+
+private object AppUpdateManager {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var downloadJob: kotlinx.coroutines.Job? = null
+    private var pendingApkFile: File? = null
+    private var awaitingInstallPermission = false
+    var state by mutableStateOf<UpdateState>(UpdateState.Idle)
+        private set
+
+    fun startDownload(context: Context, url: String) {
+        val app = context.applicationContext
+        downloadJob?.cancel()
+        state = UpdateState.Downloading(0L, -1L, 0L, -1L)
+        downloadJob = scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dir = app.filesDir.resolve("downloads").apply { mkdirs() }
+                    val partFile = dir.resolve("browserengine-update.apk.part")
+                    val targetFile = dir.resolve("browserengine-update.apk")
+                    partFile.delete()
+                    var currentUrl = url
+                    var conn: java.net.HttpURLConnection? = null
+                    for (hop in 0..5) {
+                        val next = (java.net.URL(currentUrl).openConnection() as java.net.HttpURLConnection).apply {
+                            instanceFollowRedirects = false
+                            connectTimeout = 15_000
+                            readTimeout = 30_000
+                            setRequestProperty("User-Agent", BrowserNetwork.agent(false))
+                        }
+                        val code = next.responseCode
+                        if (code in 300..399) {
+                            val location = next.getHeaderField("Location")
+                            next.disconnect()
+                            if (location.isNullOrBlank()) throw java.io.IOException("Missing redirect location")
+                            currentUrl = java.net.URL(java.net.URL(currentUrl), location).toString()
+                            continue
+                        }
+                        conn = next
+                        break
+                    }
+                    val active = conn ?: throw java.io.IOException("Too many redirects")
+                    try {
+                        if (active.responseCode !in 200..299) {
+                            throw java.io.IOException("HTTP ${active.responseCode}")
+                        }
+                        val total = active.contentLengthLong
+                        val startedAt = android.os.SystemClock.uptimeMillis()
+                        var lastUiUpdate = 0L
+                        var downloaded = 0L
+                        active.inputStream.use { input ->
+                            partFile.outputStream().use { output ->
+                                val buf = ByteArray(32 * 1024)
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    output.write(buf, 0, n)
+                                    downloaded += n
+                                    val now = android.os.SystemClock.uptimeMillis()
+                                    if (now - lastUiUpdate >= 200L) {
+                                        lastUiUpdate = now
+                                        val elapsedMs = (now - startedAt).coerceAtLeast(1L)
+                                        val speed = downloaded * 1000L / elapsedMs
+                                        val eta = if (total > downloaded && speed > 0L) (total - downloaded) / speed else -1L
+                                        withContext(Dispatchers.Main.immediate) {
+                                            state = UpdateState.Downloading(downloaded, total, speed, eta)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        active.disconnect()
+                    }
+                    if (targetFile.exists()) targetFile.delete()
+                    if (!partFile.renameTo(targetFile)) {
+                        partFile.copyTo(targetFile, overwrite = true)
+                        partFile.delete()
+                    }
+                    targetFile
+                }
+            }
+            result.onSuccess { file ->
+                pendingApkFile = file
+                state = UpdateState.ReadyToInstall
+                installOrRequestPermission(context)
+            }.onFailure { error ->
+                if (error is kotlinx.coroutines.CancellationException) {
+                    state = UpdateState.Idle
+                } else {
+                    state = UpdateState.Error("Download failed. Try again.")
+                }
+            }
+        }
+    }
+
+    fun cancel() {
+        downloadJob?.cancel()
+        downloadJob = null
+        state = UpdateState.Idle
+    }
+
+    fun installOrRequestPermission(context: Context) {
+        val file = pendingApkFile?.takeIf { it.isFile } ?: run {
+            state = UpdateState.Error("Update file not found.")
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 26 && !context.packageManager.canRequestPackageInstalls()) {
+            awaitingInstallPermission = true
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
+            ).apply {
+                if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(intent) }
+            return
+        }
+        awaitingInstallPermission = false
+        launchInstaller(context, file)
+    }
+
+    fun onResume(activity: android.app.Activity) {
+        if (!awaitingInstallPermission) return
+        awaitingInstallPermission = false
+        val file = pendingApkFile?.takeIf { it.isFile } ?: return
+        if (Build.VERSION.SDK_INT < 26 || activity.packageManager.canRequestPackageInstalls()) {
+            launchInstaller(activity, file)
+        }
+    }
+
+    private fun launchInstaller(context: Context, file: File) {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.downloads", file)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+    }
+}
+
+@Composable
+private fun UpdateDownloadProgress(
+    state: UpdateState.Downloading,
+    modifier: Modifier = Modifier,
+    onCancel: (() -> Unit)? = null
+) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (state.totalBytes > 0L) {
+            val fraction = (state.bytesDownloaded.toFloat() / state.totalBytes.toFloat()).coerceIn(0f, 1f)
+            LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+        } else {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
+        val ctx = LocalContext.current
+        val sizeText = if (state.totalBytes > 0L) {
+            "${android.text.format.Formatter.formatShortFileSize(ctx, state.bytesDownloaded)} / ${android.text.format.Formatter.formatShortFileSize(ctx, state.totalBytes)}"
+        } else {
+            android.text.format.Formatter.formatShortFileSize(ctx, state.bytesDownloaded)
+        }
+        val speedText = if (state.speedBytesPerSec > 0L) BrowserDownloads.formatSpeed(state.speedBytesPerSec) else null
+        val etaText = BrowserDownloads.formatEta(state.etaSeconds)
+        val details = listOfNotNull(sizeText, speedText, etaText).joinToString(" · ")
+        Text(details, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (onCancel != null) {
+            TextButton(onClick = onCancel, modifier = Modifier.align(Alignment.End)) {
+                Text("Cancel")
             }
         }
     }
@@ -3098,43 +3342,80 @@ private fun BrowserScreen(
         }
         if (deprecatedPrompt && !inPip) {
             val context = LocalContext.current
+            val apkUrl = remember { ServerExperiments.updateApkUrl(context) }
+            val updateState = AppUpdateManager.state
             AlertDialog(
-                onDismissRequest = onDismissDeprecated,
+                onDismissRequest = {
+                    if (updateState !is UpdateState.Downloading) onDismissDeprecated()
+                },
                 title = { Text("Update recommended") },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("This version of BrowserEngine is deprecated and may stop working soon.")
-                        TextButton(
-                            onClick = {
-                                ServerExperiments.suppressDeprecatedForCurrentVersion(context)
-                                onDismissDeprecated()
-                            },
-                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
-                        ) { Text("Don't show again for this version") }
-                        TextButton(
-                            onClick = {
-                                ServerExperiments.suppressDeprecatedForever(context)
-                                onDismissDeprecated()
-                            },
-                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
-                        ) { Text("Don't show again") }
+                        when (updateState) {
+                            is UpdateState.Downloading -> {
+                                UpdateDownloadProgress(state = updateState, modifier = Modifier.fillMaxWidth())
+                            }
+                            is UpdateState.Error -> {
+                                Text(
+                                    updateState.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                            else -> Unit
+                        }
+                        if (updateState !is UpdateState.Downloading) {
+                            TextButton(
+                                onClick = {
+                                    ServerExperiments.suppressDeprecatedForCurrentVersion(context)
+                                    onDismissDeprecated()
+                                },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                            ) { Text("Don't show again for this version") }
+                            TextButton(
+                                onClick = {
+                                    ServerExperiments.suppressDeprecatedForever(context)
+                                    onDismissDeprecated()
+                                },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                            ) { Text("Don't show again") }
+                        }
                     }
                 },
                 confirmButton = {
-                    Button(onClick = {
-                        onDismissDeprecated()
-                        runCatching {
-                            context.startActivity(
-                                Intent(
-                                    Intent.ACTION_VIEW,
-                                    Uri.parse("https://github.com/x1colegal/BrowserEngine/releases")
-                                )
-                            )
+                    when (updateState) {
+                        is UpdateState.Downloading -> Unit
+                        is UpdateState.ReadyToInstall -> {
+                            Button(onClick = { AppUpdateManager.installOrRequestPermission(context) }) {
+                                Text("Install")
+                            }
                         }
-                    }) { Text("Update") }
+                        else -> {
+                            Button(onClick = {
+                                if (apkUrl != null) {
+                                    AppUpdateManager.startDownload(context, apkUrl)
+                                } else {
+                                    onDismissDeprecated()
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(
+                                                Intent.ACTION_VIEW,
+                                                Uri.parse("https://github.com/x1colegal/BrowserEngine/releases")
+                                            )
+                                        )
+                                    }
+                                }
+                            }) { Text("Update") }
+                        }
+                    }
                 },
                 dismissButton = {
-                    TextButton(onClick = onDismissDeprecated) { Text("OK") }
+                    if (updateState is UpdateState.Downloading) {
+                        TextButton(onClick = AppUpdateManager::cancel) { Text("Cancel") }
+                    } else {
+                        TextButton(onClick = onDismissDeprecated) { Text("OK") }
+                    }
                 }
             )
         }
@@ -3624,10 +3905,14 @@ private fun BrowserContent(
         var pullRefreshing by remember(browser.session) { mutableStateOf(false) }
         @OptIn(ExperimentalMaterial3Api::class)
         val webPullState = rememberPullToRefreshState()
-        LaunchedEffect(pullRefreshing, browser.progress) {
+        LaunchedEffect(pullRefreshing) {
             if (pullRefreshing) {
                 kotlinx.coroutines.delay(350L)
-                if (browser.progress >= 100) pullRefreshing = false
+                androidx.compose.runtime.snapshotFlow { browser.progress >= 100 || browser.failure != null }
+                    .first { it }
+                pullRefreshing = false
+            } else {
+                webPullState.animateToHidden()
             }
         }
         val isSettingsScreen = screen in setOf(
@@ -3679,7 +3964,28 @@ private fun BrowserContent(
                             attachGeckoView = true
                         }
                     }
-                    if (attachGeckoView) AndroidView(
+                    if (attachGeckoView) {
+                        var activePanRatio by remember(browser.session) { mutableStateOf<Float?>(null) }
+                        val liveRatio = browser.focusedInputBottomRatio
+                        if (liveRatio != null) {
+                            activePanRatio = liveRatio
+                        } else if (!imeVisible) {
+                            activePanRatio = null
+                        }
+                        val imeNetBottomPx = if (!resizeForIme && !addressFocused) {
+                            (imeInsets.getBottom(density) - navInsets.getBottom(density)).coerceAtLeast(0)
+                        } else 0
+                        val rawPanY = if (!resizeForIme && !addressFocused && imeNetBottomPx > 0 && geckoHeightPx > 0 && activePanRatio != null) {
+                            val focusedBottomPx = activePanRatio!! * geckoHeightPx
+                            val visibleBottomPx = (geckoHeightPx - imeNetBottomPx - panPadPx).coerceAtLeast(0f)
+                            (focusedBottomPx - visibleBottomPx).coerceIn(0f, imeNetBottomPx.toFloat())
+                        } else 0f
+                        val animatedPanY by androidx.compose.animation.core.animateFloatAsState(
+                            targetValue = rawPanY,
+                            animationSpec = tween(durationMillis = 80),
+                            label = "ime_pan"
+                        )
+                        AndroidView(
                         factory = { context ->
                             val attachedSession = browser.session
                             BrowserGeckoView(context).apply {
@@ -3830,15 +4136,7 @@ private fun BrowserContent(
                                 doOnAttach { post { browser.onWebViewAttached(attachedSession, this) } }
                             }
                         },
-                        modifier = Modifier.fillMaxSize().graphicsLayer {
-                            val focusedBottomRatio = browser.focusedInputBottomRatio
-                            val imeNetBottomPx = (imeInsets.getBottom(density) - navInsets.getBottom(density)).coerceAtLeast(0)
-                            translationY = if (!resizeForIme && imeNetBottomPx > 0 && geckoHeightPx > 0 && focusedBottomRatio != null) {
-                                val focusedBottomPx = focusedBottomRatio * geckoHeightPx
-                                val visibleBottomPx = (geckoHeightPx - imeNetBottomPx - panPadPx).coerceAtLeast(0f)
-                                -(focusedBottomPx - visibleBottomPx).coerceIn(0f, imeNetBottomPx.toFloat())
-                            } else 0f
-                        },
+                        modifier = Modifier.fillMaxSize().graphicsLayer { translationY = -animatedPanY },
                         onRelease = {
                             browser.detachWebView(it)
                             it.releaseSession()
@@ -3868,6 +4166,7 @@ private fun BrowserContent(
                             }
                         }
                     )
+                    }
                 }
             }
             if (canPullToRefresh) {
@@ -4046,7 +4345,8 @@ private fun BrowserContent(
                     )
                 }
                 screen == Screen.Certificate -> Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    CertificateDetails(browser.certificate, browser.certificateRejected)
+                    val cert = browser.certificate
+                    CertificateDetails(cert, browser.certificateRejected || browser.untrustedCertificateScreen || (cert == null && browser.failure != null))
                 }
                 else -> {
                     when {
@@ -4144,13 +4444,11 @@ private fun BrowserContent(
                             TextButton(onClick = browser::reload) { Text("Try again") }
                         }
                     }
-                    AnimatedVisibility(
-                        visible = !inPip && !webFullscreen && !browser.homeLoading &&
-                            browser.url.isNotEmpty() && browser.progress < 100,
-                        enter = fadeIn(), exit = fadeOut()
-                    ) {
-                        LinearProgressIndicator(progress = { browser.progress / 100f }, modifier = Modifier.fillMaxWidth())
-                    }
+                    PageProgressBar(
+                        browser = browser,
+                        visible = screen == Screen.Browser && !inPip && !webFullscreen &&
+                            !browser.homeLoading && browser.url.isNotEmpty()
+                    )
                     @OptIn(ExperimentalMaterial3Api::class)
                     SnackbarHost(
                         hostState = snackbarHostState,
@@ -4649,20 +4947,32 @@ private fun NavigationIcon(
 }
 
 @Composable
+private fun PageProgressBar(browser: BrowserSession, visible: Boolean) {
+    AnimatedVisibility(
+        visible = visible && browser.progress < 100,
+        enter = fadeIn(),
+        exit = fadeOut()
+    ) {
+        LinearProgressIndicator(progress = { browser.progress / 100f }, modifier = Modifier.fillMaxWidth())
+    }
+}
+
+@Composable
 private fun CertificateDetails(certificate: java.security.cert.X509Certificate?, rejected: Boolean) {
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp)) {
+        if (rejected) {
+            Text(
+                "Certificate details cannot be shown while on the untrusted certificate screen.",
+                color = MaterialTheme.colorScheme.error
+            )
+            return@Column
+        }
         if (certificate == null) {
             Text("No certificate details are available for this page.")
             return@Column
         }
-        if (rejected) {
-            Text("The browser rejected this certificate.", color = MaterialTheme.colorScheme.error)
-            Spacer(Modifier.height(12.dp))
-        }
         val names = remember(certificate) { android.net.http.SslCertificate(certificate) }
         val formatter = remember { java.text.DateFormat.getDateTimeInstance() }
-        Text("Issued to", style = MaterialTheme.typography.titleMedium)
-        CertificateName(names.issuedTo)
         val alternativeNames = remember(certificate) {
             runCatching {
                 certificate.subjectAlternativeNames.orEmpty().mapNotNull { entry ->
@@ -4670,6 +4980,12 @@ private fun CertificateDetails(certificate: java.security.cert.X509Certificate?,
                 }.distinct()
             }.getOrDefault(emptyList())
         }
+        Text("Issued to", style = MaterialTheme.typography.titleMedium)
+        CertificateName(
+            names.issuedTo.cName.orEmpty(),
+            names.issuedTo.oName.orEmpty(),
+            names.issuedTo.uName.orEmpty()
+        )
         if (alternativeNames.isNotEmpty()) {
             ListItem(
                 headlineContent = { Text("Subject Alternative Names (SAN)") },
@@ -4681,7 +4997,11 @@ private fun CertificateDetails(certificate: java.security.cert.X509Certificate?,
             )
         }
         Text("Issued by", style = MaterialTheme.typography.titleMedium)
-        CertificateName(names.issuedBy)
+        CertificateName(
+            names.issuedBy.cName.orEmpty(),
+            names.issuedBy.oName.orEmpty(),
+            names.issuedBy.uName.orEmpty()
+        )
         Text("Validity period", style = MaterialTheme.typography.titleMedium)
         ListItem(headlineContent = { Text("Valid from") }, supportingContent = { Text(formatter.format(certificate.notBefore)) })
         ListItem(headlineContent = { Text("Valid until") }, supportingContent = { Text(formatter.format(certificate.notAfter)) })
@@ -4690,11 +5010,11 @@ private fun CertificateDetails(certificate: java.security.cert.X509Certificate?,
 }
 
 @Composable
-private fun CertificateName(name: android.net.http.SslCertificate.DName) {
+private fun CertificateName(cn: String, o: String, ou: String) {
     val unavailable = "Not specified"
-    ListItem(headlineContent = { Text("Common Name (CN)") }, supportingContent = { Text(name.cName.orEmpty().ifBlank { unavailable }) })
-    ListItem(headlineContent = { Text("Organization (O)") }, supportingContent = { Text(name.oName.orEmpty().ifBlank { unavailable }) })
-    ListItem(headlineContent = { Text("Organizational Unit (OU)") }, supportingContent = { Text(name.uName.orEmpty().ifBlank { unavailable }) })
+    ListItem(headlineContent = { Text("Common Name (CN)") }, supportingContent = { Text(cn.ifBlank { unavailable }) })
+    ListItem(headlineContent = { Text("Organization (O)") }, supportingContent = { Text(o.ifBlank { unavailable }) })
+    ListItem(headlineContent = { Text("Organizational Unit (OU)") }, supportingContent = { Text(ou.ifBlank { unavailable }) })
 }
 
 @Composable private fun ConnectionScreen(
@@ -4725,6 +5045,20 @@ private fun CertificateName(name: android.net.http.SslCertificate.DName) {
     ) {
         if (url == null) {
             Text("Open a website to see its connection details.")
+            return@Column
+        }
+        if (browser.untrustedCertificateScreen) {
+            Text(
+                "Connection details cannot be shown while on the untrusted certificate screen.",
+                color = MaterialTheme.colorScheme.error
+            )
+            return@Column
+        }
+        if (browser.failure != null) {
+            Text(
+                "Connection details cannot be shown while on an error screen.",
+                color = MaterialTheme.colorScheme.error
+            )
             return@Column
         }
         Text(url.httpHost.orEmpty(), style = MaterialTheme.typography.titleLarge)

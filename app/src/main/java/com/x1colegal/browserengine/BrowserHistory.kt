@@ -359,19 +359,22 @@ internal class BrowserHistory private constructor(private val app: Context) {
     }
 
     private fun save() {
-        val array = JSONArray()
-        for (entry in entries) {
-            array.put(
-                JSONObject()
-                    .put("id", entry.id)
-                    .put("type", entry.type.name)
-                    .put("title", entry.title)
-                    .put("url", entry.url)
-                    .put("host", entry.host)
-                    .put("timestamp", entry.timestamp)
-            )
+        val snapshot = entries.toList()
+        scope.launch(Dispatchers.Default) {
+            val array = JSONArray()
+            for (entry in snapshot) {
+                array.put(
+                    JSONObject()
+                        .put("id", entry.id)
+                        .put("type", entry.type.name)
+                        .put("title", entry.title)
+                        .put("url", entry.url)
+                        .put("host", entry.host)
+                        .put("timestamp", entry.timestamp)
+                )
+            }
+            prefs.edit().putString("entries", array.toString(2)).apply()
         }
-        prefs.edit().putString("entries", array.toString(2)).apply()
     }
 
     companion object {
