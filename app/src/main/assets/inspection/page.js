@@ -142,11 +142,28 @@
   function keepFocusedVisible() {
     const el = activeEditable();
     if (!el) return;
-    const vh = window.innerHeight || document.documentElement?.clientHeight || 0;
+    const vh = window.visualViewport?.height || window.innerHeight || document.documentElement?.clientHeight || 0;
     if (vh <= 0) return;
     const rect = el.getBoundingClientRect();
-    if (rect.bottom > vh - 8 || rect.top < 0) {
-      try { el.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (_) {}
+    const bottom = effectiveFocusedBottom(el);
+    if (bottom > vh - 16 || rect.top < 0) {
+      try { el.scrollIntoView({ block: "center", inline: "nearest" }); } catch (_) {}
+    }
+  }
+
+  let resizeSyncTimers = [];
+  function scheduleKeepFocusedVisible(immediate = false) {
+    for (const id of resizeSyncTimers) clearTimeout(id);
+    resizeSyncTimers = [];
+    if (immediate) {
+      keepFocusedVisible();
+      reportFocusedRect();
+    }
+    for (const delay of [120, 280]) {
+      resizeSyncTimers.push(setTimeout(() => {
+        keepFocusedVisible();
+        reportFocusedRect();
+      }, delay));
     }
   }
 
@@ -200,25 +217,93 @@
   document.addEventListener("input", () => {
     reportFocusedRect();
   }, true);
-  window.addEventListener("resize", () => {
-    if (activeEditable()) reportFocusedRect();
-  }, { passive: true });
+  const overriddenLandscapeMedia = new WeakMap();
+  function syncPortraitKeyboardOrientation() {
+    const isPhysicalPortrait =
+      (window.screen?.orientation?.type || "").startsWith("portrait") ||
+      (window.screen && window.screen.height > window.screen.width);
+    const shouldSuppressLandscape =
+      isPhysicalPortrait && window.innerWidth > window.innerHeight && !!activeEditable();
+    for (const sheet of Array.from(document.styleSheets || [])) {
+      let rules;
+      try {
+        rules = sheet.cssRules;
+      } catch (_) {
+        continue;
+      }
+      if (!rules) continue;
+      for (const rule of Array.from(rules)) {
+        if (typeof CSSMediaRule === "undefined" || !(rule instanceof CSSMediaRule)) continue;
+        if (shouldSuppressLandscape) {
+          const text = rule.media?.mediaText || "";
+          if (/orientation\s*:\s*landscape/i.test(text) && !overriddenLandscapeMedia.has(rule)) {
+            overriddenLandscapeMedia.set(rule, text);
+            try { rule.media.mediaText = "not all"; } catch (_) {}
+          }
+        } else if (overriddenLandscapeMedia.has(rule)) {
+          const orig = overriddenLandscapeMedia.get(rule);
+          overriddenLandscapeMedia.delete(rule);
+          try { rule.media.mediaText = orig; } catch (_) {}
+        }
+      }
+    }
+  }
+
+  let lastResizeSyncAt = 0;
+  function onViewportResize() {
+    syncPortraitKeyboardOrientation();
+    if (!activeEditable()) return;
+    const now = performance.now();
+    if (now - lastResizeSyncAt >= 90) {
+      lastResizeSyncAt = now;
+      keepFocusedVisible();
+      reportFocusedRect();
+    }
+    scheduleKeepFocusedVisible(false);
+  }
+  document.addEventListener("pointerup", e => {
+    const el = activeEditable();
+    if (el && (e.target === el || el.contains(e.target))) {
+      scheduleKeepFocusedVisible(true);
+    }
+  }, true);
+  window.addEventListener("resize", onViewportResize, { passive: true });
+  window.visualViewport?.addEventListener("resize", onViewportResize, { passive: true });
+  window.addEventListener("orientationchange", syncPortraitKeyboardOrientation, { passive: true });
+  document.addEventListener("visibilitychange", () => {
+    syncPortraitKeyboardOrientation();
+    if (!document.hidden && activeEditable()) scheduleKeepFocusedVisible();
+  });
+  window.addEventListener("focus", onViewportResize, { passive: true });
   document.addEventListener("focusout", () => {
     clearFocusInTimers();
     clearTimeout(focusOutTimer);
     focusOutTimer = setTimeout(() => {
+      syncPortraitKeyboardOrientation();
       if (!activeEditable()) reportFocusedRect();
     }, 150);
   }, true);
 
   let lastPullAtTop = null;
   function sendPullState(atTop) {
-    if (window !== window.top || lastPullAtTop === atTop) return;
+    if (window !== window.top) {
+      try { window.top.postMessage({ __bePullState: Boolean(atTop) }, "*"); } catch (_) {}
+      return;
+    }
+    if (lastPullAtTop === atTop) return;
     lastPullAtTop = atTop;
     browser.runtime.sendNativeMessage("connection", {
       event: "pull_state",
       atTop
     }).catch(() => {});
+  }
+
+  if (window === window.top) {
+    window.addEventListener("message", e => {
+      if (e.data && typeof e.data.__bePullState === "boolean") {
+        sendPullState(e.data.__bePullState);
+      }
+    }, { passive: true });
   }
 
   function isTargetAtTop(target) {
@@ -245,19 +330,21 @@
       if (s.overscrollBehaviorY === "contain" || s.overscrollBehaviorY === "none") return false;
       const ta = s.touchAction;
       if (ta === "none" || ta === "pan-x" || ta === "pan-left" || ta === "pan-right") return false;
-      el = el.parentElement;
+      el = el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
     }
     return true;
   }
 
   document.addEventListener("touchstart", e => {
     const atTop = !e.defaultPrevented && isTargetAtTop(e.target);
-    lastPullAtTop = atTop;
     if (window === window.top) {
+      lastPullAtTop = atTop;
       browser.runtime.sendNativeMessage("connection", {
         event: "pull_state",
         atTop
       }).catch(() => {});
+    } else {
+      sendPullState(atTop);
     }
   }, { capture: false, passive: true });
   document.addEventListener("touchmove", e => {

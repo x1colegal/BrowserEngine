@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.12
+
+- Keep fixed bottom controls and focused inputs above the soft keyboard using settled IME viewport padding (`tween(240)`), throttled `scrollIntoView` re-sync on resize/return, and a portrait-keyboard `@media (orientation: landscape)` guard so sites like `famelack.com` do not falsely trigger rotate-device overlays.
+- Add the `connection_info_start` server experiment (dependent on `pull_to_refresh`) to place the connection info icon at the start of the address bar with vertically centered URL text metrics, and reduce the address bar pill height to `40.dp`.
+- Run `page.js` across `all_frames` and forward `pull_state` from subframes (`<iframe>`s such as Chatango) and Shadow DOM scroll containers so swiping down inside embedded chats scrolls instead of triggering pull-to-refresh.
+
 ## 5.11
 
 - Make incognito mode per-tab: toggling incognito switches the current tab in-place (reloading the current page in private/normal mode without closing or creating tabs), while new tabs and popups inherit the active tab's incognito state.

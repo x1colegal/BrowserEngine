@@ -472,7 +472,8 @@ internal enum class ServerExperiment(val key: String) {
     TAB_THUMBNAILS("tab_thumbnails"),
     CONTEXT_MENU_ACTIONS("context_menu_actions"),
     HOME_TABS("home_tabs"),
-    PULL_TO_REFRESH("pull_to_refresh")
+    PULL_TO_REFRESH("pull_to_refresh"),
+    CONNECTION_INFO_START("connection_info_start")
 }
 
 internal class UnknownServerExperimentException(unknownKeys: List<String>) :

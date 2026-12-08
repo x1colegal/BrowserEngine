@@ -27,9 +27,20 @@
         "https://*/*",
         "file://*/*"
       ],
+      "all_frames": true,
       "run_at": "document_start",
       "js": [
-        "page.js",
+        "page.js"
+      ]
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*",
+        "file://*/*"
+      ],
+      "run_at": "document_start",
+      "js": [
         "video.js"
       ],
       "css": [

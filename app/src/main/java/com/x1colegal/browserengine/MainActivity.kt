@@ -3929,18 +3929,47 @@ private fun BrowserContent(
                     tabs.openHome(browser)
                     address.edit { replace(0, length, "") }
                 }
+                val pullToRefreshEnabled = ServerExperiment.PULL_TO_REFRESH.key in activeExperiments
+                val infoAtStartEnabled = pullToRefreshEnabled && ServerExperiment.CONNECTION_INFO_START.key in activeExperiments
+                val edited = address.text.toString() != syncedUrl
+                val infoAtStart = infoAtStartEnabled && !edited
+                val infoAtEnd = pullToRefreshEnabled && !infoAtStartEnabled && !edited
                 Row(
-                    Modifier.weight(1f).height(48.dp)
+                    Modifier.weight(1f).height(40.dp)
                         .background(MaterialTheme.colorScheme.surfaceContainer, MaterialTheme.shapes.extraLarge)
-                        .padding(start = 12.dp),
+                        .padding(start = if (infoAtStart) 6.dp else 12.dp, end = if (infoAtStart) 12.dp else 0.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (infoAtStart) {
+                        Box(
+                            Modifier.size(32.dp)
+                                .clip(androidx.compose.foundation.shape.CircleShape)
+                                .clickable { screen = Screen.Connection },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                if (ServerExperiment.CONNECTION_INFO_ICON.key in activeExperiments) Icons.Default.Info
+                                else Icons.Default.MoreVert,
+                                "Connection details",
+                                Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    val urlTextStyle = MaterialTheme.typography.bodyMedium.copy(
+                        color = MaterialTheme.colorScheme.onSurface,
+                        lineHeight = MaterialTheme.typography.bodyMedium.fontSize,
+                        platformStyle = androidx.compose.ui.text.PlatformTextStyle(includeFontPadding = false),
+                        lineHeightStyle = androidx.compose.ui.text.style.LineHeightStyle(
+                            alignment = androidx.compose.ui.text.style.LineHeightStyle.Alignment.Center,
+                            trim = androidx.compose.ui.text.style.LineHeightStyle.Trim.Both
+                        )
+                    )
                     BasicTextField(
                         state = address,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f).align(Alignment.CenterVertically)
                             .onFocusChanged { addressFocused = it.isFocused }
                             .semantics { contentDescription = "Search or enter address" },
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                        textStyle = urlTextStyle,
                         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                         lineLimits = TextFieldLineLimits.SingleLine,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
@@ -3951,7 +3980,7 @@ private fun BrowserContent(
                                 if (address.text.isEmpty()) {
                                     Text(
                                         "Search or enter address", maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                        style = MaterialTheme.typography.bodyMedium,
+                                        style = urlTextStyle,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
@@ -3959,15 +3988,13 @@ private fun BrowserContent(
                             }
                         }
                     )
-                    val pullToRefreshEnabled = ServerExperiment.PULL_TO_REFRESH.key in activeExperiments
-                    val edited = address.text.toString() != syncedUrl
-                    if (pullToRefreshEnabled && !edited) {
+                    if (infoAtEnd) {
                         NavigationIcon(
                             if (ServerExperiment.CONNECTION_INFO_ICON.key in activeExperiments) Icons.Default.Info
                             else Icons.Default.MoreVert,
                             "Connection details"
                         ) { screen = Screen.Connection }
-                    } else {
+                    } else if (!infoAtStart) {
                         NavigationIcon(
                             if (edited) Icons.AutoMirrored.Filled.ArrowForward else Icons.Default.Refresh,
                             if (edited) "Go" else "Reload",
@@ -4120,14 +4147,35 @@ private fun BrowserContent(
         val isSettingsScreen = screen in setOf(
             Screen.Settings, Screen.Theme, Screen.HttpVersions, Screen.TlsCiphers, Screen.Cookies, Screen.PlayerOptions
         )
-        val resizeForIme = screen != Screen.Browser || browser.nativeHome || media != null
+        val density = LocalDensity.current
+        val navBottomPx = WindowInsets.navigationBars.getBottom(density)
+        val imePx = if (!inPip && !addressFocused) {
+            (WindowInsets.ime.getBottom(density) - navBottomPx).coerceAtLeast(0)
+        } else 0
+        @OptIn(ExperimentalLayoutApi::class)
+        val imeTargetPx = if (!inPip && !addressFocused) {
+            (WindowInsets.imeAnimationTarget.getBottom(density) - navBottomPx).coerceAtLeast(0)
+        } else 0
+        var settledImePx by remember { mutableStateOf(0) }
+        val nextSettledImePx = when {
+            imePx == 0 && imeTargetPx == 0 -> 0
+            imeTargetPx > 0 && imePx >= imeTargetPx -> imePx
+            else -> settledImePx
+        }
+        if (nextSettledImePx != settledImePx) settledImePx = nextSettledImePx
+        val settledImeDp by androidx.compose.animation.core.animateDpAsState(
+            targetValue = with(density) { nextSettledImePx.toDp() },
+            animationSpec = tween(240),
+            label = "ime_settle"
+        )
         var geckoWidthPx by remember { mutableStateOf(0) }
         var geckoHeightPx by remember { mutableStateOf(0) }
-        val panPadPx = with(density) { 12.dp.toPx() }
         Box(
             Modifier.fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
                 .padding(padding)
                 .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(bottom = settledImeDp)
                 .clipToBounds()
                 .onSizeChanged {
                     geckoWidthPx = it.width
@@ -4221,26 +4269,6 @@ private fun BrowserContent(
                         }
                     }
                     if (attachGeckoView) {
-                        var activePanRatio by remember(browser.session) { mutableStateOf<Float?>(null) }
-                        val liveRatio = browser.focusedInputBottomRatio
-                        if (liveRatio != null) {
-                            activePanRatio = liveRatio
-                        } else if (!imeVisible) {
-                            activePanRatio = null
-                        }
-                        val imeNetBottomPx = if (!resizeForIme && !addressFocused) {
-                            (imeInsets.getBottom(density) - navInsets.getBottom(density)).coerceAtLeast(0)
-                        } else 0
-                        val rawPanY = if (!resizeForIme && !addressFocused && imeNetBottomPx > 0 && geckoHeightPx > 0 && activePanRatio != null) {
-                            val focusedBottomPx = activePanRatio!! * geckoHeightPx
-                            val visibleBottomPx = (geckoHeightPx - imeNetBottomPx - panPadPx).coerceAtLeast(0f)
-                            (focusedBottomPx - visibleBottomPx).coerceIn(0f, imeNetBottomPx.toFloat())
-                        } else 0f
-                        val animatedPanY by androidx.compose.animation.core.animateFloatAsState(
-                            targetValue = rawPanY,
-                            animationSpec = tween(durationMillis = 80),
-                            label = "ime_pan"
-                        )
                         AndroidView(
                         factory = { context ->
                             val attachedSession = browser.session
@@ -4392,7 +4420,7 @@ private fun BrowserContent(
                                 doOnAttach { post { browser.onWebViewAttached(attachedSession, this) } }
                             }
                         },
-                        modifier = Modifier.fillMaxSize().graphicsLayer { translationY = -animatedPanY },
+                        modifier = Modifier.fillMaxSize(),
                         onRelease = {
                             browser.detachWebView(it)
                             it.releaseSession()
@@ -4432,7 +4460,7 @@ private fun BrowserContent(
                         val widthDp = with(density) { (embedded.rect.widthRatio * geckoWidthPx).coerceAtLeast(1f).toDp() }
                         val heightDp = with(density) { (embedded.rect.heightRatio * geckoHeightPx).coerceAtLeast(1f).toDp() }
                         val offsetX = if (showEmbedded) kotlin.math.round(embedded.rect.leftRatio * geckoWidthPx).toInt() else -20_000
-                        val offsetY = if (showEmbedded) kotlin.math.round(embedded.rect.topRatio * geckoHeightPx - animatedPanY).toInt() else -20_000
+                        val offsetY = if (showEmbedded) kotlin.math.round(embedded.rect.topRatio * geckoHeightPx).toInt() else -20_000
                         val embeddedModifier = Modifier
                             .offset { androidx.compose.ui.unit.IntOffset(offsetX, offsetY) }
                             .width(widthDp)
