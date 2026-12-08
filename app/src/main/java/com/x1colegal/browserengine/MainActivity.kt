@@ -927,8 +927,7 @@ private class BrowserTabs(
     private var failedWeatherLocation: Pair<String, String?>? = null
     var weatherError by mutableStateOf<String?>(null)
         private set
-    var incognito by mutableStateOf(false)
-        private set
+    val incognito get() = current?.incognito == true
     val savedWeatherLocation get() = homeClient.savedWeatherLocation()
     var cookiesAllowed by mutableStateOf(preferences.getBoolean(COOKIES_ALLOWED, true))
         private set
@@ -1038,18 +1037,25 @@ private class BrowserTabs(
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(::finishStartup, 1_500L)
     }
 
-    fun newTab(url: String = "", popup: Boolean = false, parentTabId: Long? = null): BrowserSession {
+    fun newTab(url: String = "", popup: Boolean = false, parentTabId: Long? = null, incognito: Boolean = false): BrowserSession {
         val mediaMime = if (!popup && (url.startsWith("file://", ignoreCase = true) || url.startsWith("content://", ignoreCase = true))) {
             BrowserNetwork.mediaMime(url, null)
         } else null
         val home = !popup && mediaMime == null && (url.isEmpty() || url.substringBefore('#') == HOME_URL)
         val tabId = nextTabId++
+        var createdTab: BrowserSession? = null
         val tab = BrowserSession(
             tabId, appContext, runtime, preferences, if (home || mediaMime != null) "" else url, popup, parentTabId, downloads, history, executor,
             incognito, filePicker, { customCertificateWarning }, ::showHome
         ) { destination ->
-            newTab(url = destination, popup = true, parentTabId = tabId).session
+            newTab(
+                url = destination,
+                popup = true,
+                parentTabId = tabId,
+                incognito = createdTab?.incognito ?: incognito
+            ).session
         }
+        createdTab = tab
         tabs.add(tab)
         if (extensionReady) tab.startInspector(inspector)
         select(tab)
@@ -1063,16 +1069,8 @@ private class BrowserTabs(
     }
 
     fun toggleIncognito() {
-        incognito = !incognito
-        homeRequests.values.forEach { it.cancel() }
-        homeRequests.clear()
-        nativeHomeSections = null
-        nativeHomeWeather = null
-        val oldTabs = tabs.toList()
-        tabs.clear()
-        current = null
-        oldTabs.forEach { it.close() }
-        newTab()
+        val active = current ?: return
+        active.updateIncognito(!active.incognito)
     }
 
     fun openHome(tab: BrowserSession) {
@@ -1491,12 +1489,24 @@ private class BrowserSession(
     private val downloads: BrowserDownloads,
     private val history: BrowserHistory,
     private val executor: GeckoWebExecutor,
-    private val incognito: Boolean,
+    initialIncognito: Boolean,
     private val filePicker: BrowserFilePicker,
     private val useCustomCertificateWarning: () -> Boolean,
     private val onHomeVisited: (BrowserSession) -> Unit,
     private val openPopup: (String) -> GeckoSession
 ) {
+    var incognito by mutableStateOf(initialIncognito)
+        private set
+
+    fun updateIncognito(enabled: Boolean) {
+        if (incognito == enabled) return
+        incognito = enabled
+        replaceWebSession()
+        if (media == null && url.isNotEmpty()) {
+            reload()
+        }
+    }
+
     var desktop by mutableStateOf(popup && desktopModeFor(restore))
         private set
     var url by mutableStateOf("")
@@ -3630,7 +3640,7 @@ private fun BrowserScreen(
                     },
                     actions = {
                         NavigationIcon(Icons.Default.Add, "New tab") {
-                            tabs.newTab()
+                            tabs.newTab(incognito = tabs.incognito)
                             tabsVisible = false
                         }
                     }
@@ -4889,11 +4899,11 @@ private fun BrowserContent(
                         }
                         ActionRow(Icons.Default.OpenInNew, "Open image in new tab") {
                             browser.downloadChoice = null
-                            tabs.newTab(img, parentTabId = browser.id)
+                            tabs.newTab(img, parentTabId = browser.id, incognito = browser.incognito)
                         }
                         ActionRow(Icons.Default.Download, "Download image") {
                             browser.downloadChoice = null
-                            tabs.downloads.fetch(tabs.executor, img, browser.desktop, tabs.incognito)
+                            tabs.downloads.fetch(tabs.executor, img, browser.desktop, browser.incognito)
                         }
                         ActionRow(Icons.Default.ContentCopy, "Copy image") {
                             browser.downloadChoice = null
@@ -4921,11 +4931,11 @@ private fun BrowserContent(
                     target.linkUrl?.let { link ->
                         ActionRow(Icons.Default.OpenInNew, "Open link in new tab") {
                             browser.downloadChoice = null
-                            tabs.newTab(link, parentTabId = browser.id)
+                            tabs.newTab(link, parentTabId = browser.id, incognito = browser.incognito)
                         }
                         ActionRow(Icons.Default.Download, "Download link") {
                             browser.downloadChoice = null
-                            tabs.downloads.fetch(tabs.executor, link, browser.desktop, tabs.incognito)
+                            tabs.downloads.fetch(tabs.executor, link, browser.desktop, browser.incognito)
                         }
                         ActionRow(Icons.Default.Link, "Copy link") {
                             browser.downloadChoice = null
@@ -5039,7 +5049,7 @@ private fun TabList(
                     val isHome = tab.nativeHome && tab.media == null
                     val host = tab.displayUrl.toHttpUriOrNull()?.httpHost.orEmpty()
                     val favicon = if (isHome || tab.media != null) null else tabs.history.iconFor(tab.displayUrl)
-                    if (!isHome && tab.media == null && host.isNotEmpty() && !tabs.incognito) {
+                    if (!isHome && tab.media == null && host.isNotEmpty() && !tab.incognito) {
                         LaunchedEffect(tab.displayUrl) { tabs.history.ensureFavicon(tab.displayUrl, tabs.executor) }
                     }
                     val title = tab.title.takeIf { tab.media == null }.orEmpty().ifBlank { host.ifBlank { "New tab" } }

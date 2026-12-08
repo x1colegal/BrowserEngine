@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.11
+
+- Make incognito mode per-tab: toggling incognito switches the current tab in-place (reloading the current page in private/normal mode without closing or creating tabs), while new tabs and popups inherit the active tab's incognito state.
+
 ## 5.10
 
 - Prevent the basic/legacy start screen (`Old Home`) from flashing when opening popup/`target="_blank"` links before `onPageStart` fires.
