@@ -139,15 +139,48 @@
     return bottom;
   }
 
+  const unpinnedStickyHeaders = new Map();
+  function restoreStickyHeaders() {
+    for (const [node, prev] of unpinnedStickyHeaders.entries()) {
+      try {
+        if (prev.value) node.style.setProperty("position", prev.value, prev.priority);
+        else node.style.removeProperty("position");
+      } catch (_) {}
+    }
+    unpinnedStickyHeaders.clear();
+  }
+
   function keepFocusedVisible() {
     const el = activeEditable();
-    if (!el) return;
+    if (!el) {
+      restoreStickyHeaders();
+      return;
+    }
     const vh = window.visualViewport?.height || window.innerHeight || document.documentElement?.clientHeight || 0;
     if (vh <= 0) return;
     const rect = el.getBoundingClientRect();
     const bottom = effectiveFocusedBottom(el);
     if (bottom > vh - 16 || rect.top < 0) {
       try { el.scrollIntoView({ block: "center", inline: "nearest" }); } catch (_) {}
+      const afterBottom = effectiveFocusedBottom(el);
+      const afterRect = el.getBoundingClientRect();
+      if (afterBottom > vh - 16 || afterRect.top < 0) {
+        let cur = el.parentElement;
+        while (cur && cur !== document.body && cur !== document.documentElement) {
+          const pos = getComputedStyle(cur).position;
+          if (pos === "sticky") {
+            if (!unpinnedStickyHeaders.has(cur)) {
+              unpinnedStickyHeaders.set(cur, {
+                value: cur.style.getPropertyValue("position"),
+                priority: cur.style.getPropertyPriority("position")
+              });
+            }
+            cur.style.setProperty("position", "relative", "important");
+          }
+          cur = cur.parentElement;
+        }
+        try { el.scrollIntoView({ block: "center", inline: "nearest" }); } catch (_) {}
+      }
     }
   }
 
@@ -280,7 +313,10 @@
     clearTimeout(focusOutTimer);
     focusOutTimer = setTimeout(() => {
       syncPortraitKeyboardOrientation();
-      if (!activeEditable()) reportFocusedRect();
+      if (!activeEditable()) {
+        restoreStickyHeaders();
+        reportFocusedRect();
+      }
     }, 150);
   }, true);
 

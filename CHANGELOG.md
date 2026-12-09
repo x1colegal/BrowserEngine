@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.0
+
+- Unpin oversized `position: sticky` headers while a focused input inside them would otherwise remain below the soft keyboard (e.g. `hdrtorrent.com` mobile search), restoring `sticky` positioning on blur/close.
+
 ## 5.12
 
 - Keep fixed bottom controls and focused inputs above the soft keyboard using settled IME viewport padding (`tween(240)`), throttled `scrollIntoView` re-sync on resize/return, and a portrait-keyboard `@media (orientation: landscape)` guard so sites like `famelack.com` do not falsely trigger rotate-device overlays.
