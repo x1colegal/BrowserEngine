@@ -38,7 +38,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
 internal const val HOME_URL = "https://home.browserengine.x1colegal.com/"
-private const val API_BASE = "https://api.browserengine.x1colegal.com"
+private const val API_BASE = "https://api.browserengine.x1co.com.br"
 private val CP1252 = Charset.forName("windows-1252")
 
 internal class ApiStatus(val code: Int) : IOException("BrowserEngine API returned HTTP $code")
