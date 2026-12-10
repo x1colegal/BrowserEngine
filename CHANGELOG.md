@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.1
+
+- Disable `security.tls.client_hello.send_p384_keyshare` in `geckoview.yaml` so GeckoView 164+ keeps `X25519MLKEM768` first and falls back to `X25519` instead of `P-384` on servers without post-quantum key exchange.
+
 ## 6.0
 
 - Unpin oversized `position: sticky` headers while a focused input inside them would otherwise remain below the soft keyboard (e.g. `hdrtorrent.com` mobile search), restoring `sticky` positioning on blur/close.
