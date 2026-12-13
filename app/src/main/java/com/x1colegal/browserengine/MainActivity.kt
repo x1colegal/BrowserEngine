@@ -275,6 +275,7 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             handleExternalIntent(intent)
         }
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         applyStatusBarTheme(browser.dark)
         setContent {
             val dark = browser.dark
@@ -454,8 +455,12 @@ class MainActivity : ComponentActivity() {
     private fun applyStatusBarTheme(dark: Boolean) {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.isAppearanceLightStatusBars = !dark
+        controller.isAppearanceLightNavigationBars = !dark
         if (Build.VERSION.SDK_INT < 35) {
-            window.statusBarColor = if (dark) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+            @Suppress("DEPRECATION")
+            window.statusBarColor = android.graphics.Color.TRANSPARENT
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = android.graphics.Color.TRANSPARENT
         }
     }
 
@@ -4160,6 +4165,7 @@ private fun BrowserContent(
         val nextSettledImePx = when {
             imePx == 0 && imeTargetPx == 0 -> 0
             imeTargetPx > 0 && imePx >= imeTargetPx -> imePx
+            Build.VERSION.SDK_INT < 30 && imeTargetPx == 0 && imePx > 0 -> imePx
             else -> settledImePx
         }
         if (nextSettledImePx != settledImePx) settledImePx = nextSettledImePx

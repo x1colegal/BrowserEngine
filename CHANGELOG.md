@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.3
+
+- Enable edge-to-edge (`WindowCompat.setDecorFitsSystemWindows(window, false)`) on Android 14 and older so `WindowInsets.ime` and `WindowInsets.imeAnimationTarget` are dispatched to Compose, fixing IME settle animations and auto-closing address bar history when the keyboard is dismissed.
+
 ## 6.2
 
 - Point `API_BASE` in `BrowserHomeApi.kt` to `https://api.browserengine.x1co.com.br`.
