@@ -1528,6 +1528,46 @@ private class BrowserSession(
     private var navigationHistory by mutableStateOf(TabNavigationHistory<TabDestination>())
     private var replaceNextWebLocation = false
     private var ignoredPreviousLocation: String? = null
+    private data class PageSnapshot(
+        val url: String,
+        val title: String,
+        val thumbnail: Bitmap?,
+        val geckoLocation: String?,
+        val navigationHistory: TabNavigationHistory<TabDestination>,
+        val security: JSONObject?,
+        val pageCertificate: GeckoSession.ProgressDelegate.SecurityInformation?
+    )
+    private var preDownloadSnapshot: PageSnapshot? = null
+
+    private fun capturePreDownloadSnapshot() {
+        if (preDownloadSnapshot != null || url.isEmpty()) return
+        preDownloadSnapshot = PageSnapshot(
+            url = url,
+            title = title,
+            thumbnail = thumbnail,
+            geckoLocation = geckoLocation,
+            navigationHistory = navigationHistory,
+            security = security,
+            pageCertificate = pageCertificate
+        )
+    }
+
+    private fun restorePreDownloadSnapshot() {
+        val snapshot = preDownloadSnapshot ?: return
+        preDownloadSnapshot = null
+        url = snapshot.url
+        title = snapshot.title
+        thumbnail = snapshot.thumbnail
+        geckoLocation = snapshot.geckoLocation
+        navigationHistory = snapshot.navigationHistory
+        security = snapshot.security
+        pageCertificate = snapshot.pageCertificate
+        replaceNextWebLocation = false
+        ignoredPreviousLocation = null
+        pageLoading = false
+        progress = 100
+    }
+
     private var automaticWebRedirect: String? = null
     private var redirectChainFromUserGesture = false
     private var webLocationObserved = false
@@ -2124,6 +2164,7 @@ private class BrowserSession(
                     pageFrameLocationSeen = true
                     traceConnection("navigation error code=${error.code}")
                 }
+                preDownloadSnapshot = null
                 rejectedCertificate = uri
                     ?.takeIf { it.toHttpUriOrNull()?.scheme.equals("https", true) }
                     ?.let { failedUrl -> error.certificate?.let { failedUrl.substringBefore('#') to it } }
@@ -2179,6 +2220,7 @@ private class BrowserSession(
                     mediaChoice = null
                     traceConnection("start")
                     traceMode("pageStart")
+                    capturePreDownloadSnapshot()
                     this@BrowserSession.url = url
                     PasswordManager.activeSuggestions = emptyList()
                     title = ""
@@ -2229,6 +2271,7 @@ private class BrowserSession(
                     replaceNextWebLocation = false
                     ignoredPreviousLocation = null
                 }
+                preDownloadSnapshot = null
                 pageLoading = false
                 progress = 100
                 revealPageAfterFrame()
@@ -2296,14 +2339,18 @@ private class BrowserSession(
                 val mime = BrowserNetwork.mediaMime(response.uri, response.header("Content-Type"))
                 val attachment = response.header("Content-Disposition")
                     ?.substringBefore(';')?.trim()?.equals("attachment", true) == true
+                val isDataOrBlob = response.uri.startsWith("data:", ignoreCase = true) ||
+                    response.uri.startsWith("blob:", ignoreCase = true)
                 if (!attachment && mime != null && response.uri.toHttpUriOrNull() != null) {
                     response.body?.let { runCatching { it.close() } }
                     pendingNavigationUrls.clear()
+                    restorePreDownloadSnapshot()
                     openMedia(MediaTarget(response.uri, mime), response.certificate)
-                } else if (response.statusCode in 200..299 && response.body != null) {
+                } else if ((response.statusCode in 200..299 || (isDataOrBlob && response.statusCode == 0)) && response.body != null) {
                     history.suppressDownloadUrl(response.uri)
                     pendingNavigationUrls.forEach(history::suppressDownloadUrl)
                     pendingNavigationUrls.clear()
+                    restorePreDownloadSnapshot()
                     downloads.receive(response, incognito)
                 } else {
                     response.body?.let { runCatching { it.close() } }

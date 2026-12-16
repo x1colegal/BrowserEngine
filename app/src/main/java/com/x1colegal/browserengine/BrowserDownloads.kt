@@ -130,13 +130,26 @@ internal class BrowserDownloads private constructor(private val app: Context) {
     }
 
     private fun startReceive(response: WebResponse, body: InputStream, incognito: Boolean) {
+        val dataMime = if (response.uri.startsWith("data:", ignoreCase = true)) {
+            response.uri.substringAfter("data:", "").substringBefore(',').substringBefore(';')
+                .trim().ifBlank { null }
+        } else null
         val mime = response.header("Content-Type")?.substringBefore(';')?.trim()?.ifBlank { null }
+            ?: dataMime
             ?: "application/octet-stream"
         val header = response.header("Content-Disposition").orEmpty()
         val encoded = Regex("filename\\*=(?:UTF-8|utf-8)''([^;]+)").find(header)?.groupValues?.get(1)
         val plain = Regex("""(?i)filename\s*=\s*(?:"([^"]+)"|([^;]+))""").find(header)
         val named = encoded?.let(Uri::decode) ?: plain?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }
-        val name = cleanName(named ?: Uri.parse(response.uri).lastPathSegment.orEmpty())
+        val isDataOrBlob = response.uri.startsWith("data:", ignoreCase = true) ||
+            response.uri.startsWith("blob:", ignoreCase = true)
+        val fallbackName = if (isDataOrBlob) {
+            val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)?.takeIf { it.isNotBlank() }
+            if (ext != null) "download.$ext" else "download"
+        } else {
+            Uri.parse(response.uri).lastPathSegment.orEmpty()
+        }
+        val name = cleanName(named ?: fallbackName)
         val totalBytes = response.header("Content-Length")?.trim()?.toLongOrNull()?.takeIf { it > 0 } ?: -1L
         val entry = BrowserDownload(
             id = UUID.randomUUID().toString(),

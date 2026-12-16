@@ -1,5 +1,10 @@
 # Changelog
 
+## 6.4
+
+- Preserve the current page URL, title, thumbnail, and navigation history when a link triggers an external download (such as a GitHub `.zip`), preventing refresh from re-downloading the file.
+- Support `data:` and `blob:` URL downloads in `onExternalResponse` and `BrowserDownloads` (fixing Owncast `/admin` viewers chart PNG download).
+
 ## 6.3
 
 - Enable edge-to-edge (`WindowCompat.setDecorFitsSystemWindows(window, false)`) on Android 14 and older so `WindowInsets.ime` and `WindowInsets.imeAnimationTarget` are dispatched to Compose, fixing IME settle animations and auto-closing address bar history when the keyboard is dismissed.
