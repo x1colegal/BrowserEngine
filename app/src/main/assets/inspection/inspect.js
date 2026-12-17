@@ -249,3 +249,20 @@ browser.webRequest.onResponseStarted.addListener(request => {
 browser.webRequest.onErrorOccurred.addListener(request => {
   bgConnections.delete(request.requestId);
 }, mediaRequests);
+
+const lastStreamsByFrame = new Map();
+browser.webRequest.onBeforeRequest.addListener(request => {
+  if (request.tabId >= 0 && /\.(m3u8|mpd|mp4|webm|mkv)(\?|$)/i.test(request.url)) {
+    lastStreamsByFrame.set(`${request.tabId}:${request.frameId || 0}`, {url: request.url, mime: ""});
+  }
+}, {urls: ["http://*/*", "https://*/*"], types: ["xmlhttprequest", "media", "other"]});
+
+browser.runtime.onMessage.addListener((msg, sender) => {
+  if (msg?.type === "get_stream_url" && sender?.tab?.id >= 0) {
+    return Promise.resolve(
+      lastStreamsByFrame.get(`${sender.tab.id}:${sender.frameId || 0}`) ||
+      lastStreamsByFrame.get(`${sender.tab.id}:0`) ||
+      null
+    );
+  }
+});

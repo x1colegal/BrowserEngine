@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.5
+
+- Wrap GeckoView 164+'s `mPictureInPictureHandler` in a `BundleEventListener` proxy that supplies an empty `videoDetails` bundle when missing on `GeckoView:PictureInPicture:Launch`/`Resize`, fixing the `PictureInPictureController$VideoDetails` crash while keeping `PlatformPip` / `PipActivity` working on sites like `famelack.com`.
+- Always install `video.js`'s `requestPictureInPicture` hook even when GeckoView exposes a native `HTMLVideoElement.prototype.requestPictureInPicture`.
+- Fix ExoPlayer PiP close via **X** or **Expand** (`PipActivity.kt` / `PipSessionHost`) so it restores position and playback state instead of returning paused, and clear `embeddedMedia` on page reload (`onPageStart`).
+- Keep `media-intercept.js` scoped to standalone media documents (`open_media_document` with `hls.js` `blob:` -> `.m3u8`/`.mpd` resolution) without overlaying inline page `<video>` players.
+
 ## 6.4
 
 - Preserve the current page URL, title, thumbnail, and navigation history when a link triggers an external download (such as a GitHub `.zip`), preventing refresh from re-downloading the file.

@@ -114,12 +114,15 @@
     }
   }
 
+  let pagePipApiInstalled = false;
+
   function installPagePipApi() {
     const page = window.wrappedJSObject;
     const videoPrototype = page?.HTMLVideoElement?.prototype;
     const documentPrototype = page?.Document?.prototype;
     if (!videoPrototype || !documentPrototype || typeof exportFunction !== "function" ||
-        typeof videoPrototype.requestPictureInPicture === "function") return;
+        pagePipApiInstalled) return;
+    pagePipApiInstalled = true;
 
     function queuePageRequest(kind, video, resolve, reject) {
       if (!port || !supported || pendingPagePip) {

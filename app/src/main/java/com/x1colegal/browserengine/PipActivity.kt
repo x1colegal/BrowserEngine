@@ -46,7 +46,6 @@ internal object PipSessionHost {
 
     fun stopExoForTab(tabId: Long) {
         if (exoTabId != tabId) return
-        onExoClosed = null
         val stop = stopExo
         if (stop == null) {
             exoTabId = null
@@ -174,7 +173,6 @@ class PipActivity : Activity() {
             view.player = exo
             PipSessionHost.exoActive = true
             PipSessionHost.stopExo = {
-                exo.stop()
                 finishAndRemoveTask()
             }
             PipSessionHost.closePip = {

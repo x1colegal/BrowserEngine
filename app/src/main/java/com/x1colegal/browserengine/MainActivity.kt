@@ -52,6 +52,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.foundation.layout.wrapContentSize
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -518,7 +520,11 @@ class MainActivity : ComponentActivity() {
             nativePlayer?.takeIf { browser.current === tab && (tab.media == mediaTarget || tab.embeddedMedia?.target == mediaTarget) }?.let { p ->
                 val userResumedMain = p.playWhenReady || p.isPlaying
                 if (closedPos > 0L) p.seekTo(closedPos)
-                if (userResumedMain || wasPlaying) p.play() else p.pause()
+                if (userResumedMain || wasPlaying) {
+                    p.play()
+                } else {
+                    p.pause()
+                }
             }
         }
         val appCtx = applicationContext
@@ -839,7 +845,15 @@ private data class EmbeddedMediaRect(
     val topRatio: Float,
     val widthRatio: Float,
     val heightRatio: Float,
-    val visible: Boolean
+    val visible: Boolean,
+    val topLeftRadiusRatio: Float = 0f,
+    val topRightRadiusRatio: Float = 0f,
+    val bottomRightRadiusRatio: Float = 0f,
+    val bottomLeftRadiusRatio: Float = 0f,
+    val clipTopRatio: Float = topRatio,
+    val clipHeightRatio: Float = heightRatio,
+    val jsScrollXRatio: Float = 0f,
+    val jsScrollYRatio: Float = 0f
 )
 
 private data class EmbeddedMediaState(
@@ -1719,6 +1733,8 @@ private class BrowserSession(
     private var mediaTarget by mutableStateOf<MediaTarget?>(null)
     var mediaPositionMs by mutableLongStateOf(0L)
     var embeddedMedia by mutableStateOf<EmbeddedMediaState?>(null)
+    var pageMedia by mutableStateOf<MediaTarget?>(null)
+    var pageMediaPositionMs by mutableLongStateOf(0L)
 
     fun updateEmbeddedMedia(payload: JSONObject) {
         val action = payload.optString("action")
@@ -1728,12 +1744,22 @@ private class BrowserSession(
         }
         val rectObj = payload.optJSONObject("rect")
         val rect = if (rectObj != null) {
+            val topRatio = rectObj.optDouble("topRatio", 0.0).toFloat()
+            val heightRatio = rectObj.optDouble("heightRatio", 0.35).toFloat().coerceAtLeast(0.05f)
             EmbeddedMediaRect(
                 leftRatio = rectObj.optDouble("leftRatio", 0.0).toFloat(),
-                topRatio = rectObj.optDouble("topRatio", 0.0).toFloat(),
+                topRatio = topRatio,
                 widthRatio = rectObj.optDouble("widthRatio", 1.0).toFloat().coerceAtLeast(0.05f),
-                heightRatio = rectObj.optDouble("heightRatio", 0.35).toFloat().coerceAtLeast(0.05f),
-                visible = rectObj.optBoolean("visible", true)
+                heightRatio = heightRatio,
+                visible = rectObj.optBoolean("visible", true),
+                topLeftRadiusRatio = rectObj.optDouble("topLeftRadiusRatio", 0.0).toFloat().coerceAtLeast(0f),
+                topRightRadiusRatio = rectObj.optDouble("topRightRadiusRatio", 0.0).toFloat().coerceAtLeast(0f),
+                bottomRightRadiusRatio = rectObj.optDouble("bottomRightRadiusRatio", 0.0).toFloat().coerceAtLeast(0f),
+                bottomLeftRadiusRatio = rectObj.optDouble("bottomLeftRadiusRatio", 0.0).toFloat().coerceAtLeast(0f),
+                clipTopRatio = rectObj.optDouble("clipTopRatio", topRatio.toDouble()).toFloat(),
+                clipHeightRatio = rectObj.optDouble("clipHeightRatio", heightRatio.toDouble()).toFloat().coerceAtLeast(0f),
+                jsScrollXRatio = rectObj.optDouble("jsScrollXRatio", 0.0).toFloat(),
+                jsScrollYRatio = rectObj.optDouble("jsScrollYRatio", 0.0).toFloat()
             )
         } else {
             embeddedMedia?.rect ?: EmbeddedMediaRect(0f, 0.25f, 1f, 0.35f, true)
@@ -1813,6 +1839,8 @@ private class BrowserSession(
     var focusedInputBottomRatio by mutableStateOf<Float?>(null)
         private set
     var atTop by mutableStateOf(true)
+    var geckoScrollX by mutableIntStateOf(0)
+    var geckoScrollY by mutableIntStateOf(0)
         private set
     var hasTextSelection by mutableStateOf(false)
     private var inspector: WebExtension? = null
@@ -1891,9 +1919,82 @@ private class BrowserSession(
         }, onExit = {
             clearPipSession()
         })
-        if (!popup) session.open(runtime)
+        if (!popup) {
+            session.open(runtime)
+            disableGeckoPictureInPicture(session)
+        }
         if (!closeOnBack) navigationHistory = navigationHistory.visit(TabDestination.Home)
         if (!popup && restore.toHttpUriOrNull() != null) navigate(restore)
+    }
+
+    private fun disableGeckoPictureInPicture(targetSession: GeckoSession) {
+        // GeckoView Nightly 164's default mPictureInPictureHandler can throw NPE in
+        // VideoDetails(GeckoBundle) when Gecko omits the videoDetails bundle.
+        // Wrap the BundleEventListener instead of unregistering it so PlatformPip still works.
+        runCatching {
+            val handlerField = targetSession.javaClass.getDeclaredField("mPictureInPictureHandler")
+                .apply { isAccessible = true }
+            val handler = handlerField.get(targetSession) ?: return
+            if (java.lang.reflect.Proxy.isProxyClass(handler.javaClass)) return
+            val dispatcher = runCatching {
+                targetSession.javaClass.getDeclaredMethod("getEventDispatcher")
+                    .apply { isAccessible = true }
+                    .invoke(targetSession)
+            }.getOrElse {
+                targetSession.javaClass.getDeclaredField("mEventDispatcher")
+                    .apply { isAccessible = true }
+                    .get(targetSession)
+            }
+            val listenerClass = Class.forName("org.mozilla.gecko.util.BundleEventListener")
+            val events = arrayOf(
+                "GeckoView:PictureInPicture:Launch",
+                "GeckoView:PictureInPicture:Close",
+                "GeckoView:PictureInPicture:Available",
+                "GeckoView:PictureInPicture:Resize"
+            )
+            val safeProxy = java.lang.reflect.Proxy.newProxyInstance(
+                listenerClass.classLoader,
+                arrayOf(listenerClass)
+            ) { _, method, args ->
+                if (method.name == "handleMessage") {
+                    val eventName = args?.getOrNull(0) as? String
+                    val bundle = args?.getOrNull(1)
+                    if ((eventName == "GeckoView:PictureInPicture:Launch" ||
+                            eventName == "GeckoView:PictureInPicture:Resize") && bundle != null
+                    ) {
+                        runCatching {
+                            val existing = bundle.javaClass.getMethod("getBundle", String::class.java)
+                                .invoke(bundle, "videoDetails")
+                            if (existing == null) {
+                                val dummy = bundle.javaClass.getConstructor().newInstance()
+                                bundle.javaClass.getMethod("putBundle", String::class.java, dummy.javaClass)
+                                    .invoke(bundle, "videoDetails", dummy)
+                            }
+                        }
+                    }
+                    try {
+                        method.invoke(handler, *(args ?: emptyArray()))
+                    } catch (e: java.lang.reflect.InvocationTargetException) {
+                        if (e.cause !is NullPointerException) throw e.cause ?: e
+                        android.util.Log.w("BrowserEnginePiP", "Ignored GeckoView PiP NPE", e.cause)
+                    }
+                    null
+                } else {
+                    method.invoke(handler, *(args ?: emptyArray()))
+                }
+            }
+            dispatcher.javaClass.getMethod(
+                "unregisterUiThreadListener",
+                listenerClass,
+                Array<String>::class.java
+            ).invoke(dispatcher, handler, events)
+            dispatcher.javaClass.getMethod(
+                "registerUiThreadListener",
+                listenerClass,
+                Array<String>::class.java
+            ).invoke(dispatcher, safeProxy, events)
+            handlerField.set(targetSession, safeProxy)
+        }
     }
 
     private fun configureSession() {
@@ -2001,6 +2102,7 @@ private class BrowserSession(
                 return result
             }
         }
+        disableGeckoPictureInPicture(session)
         session.navigationDelegate = object : GeckoSession.NavigationDelegate {
             override fun onLocationChange(
                 session: GeckoSession, url: String?, perms: List<GeckoSession.PermissionDelegate.ContentPermission>,
@@ -2199,8 +2301,10 @@ private class BrowserSession(
 
         session.scrollDelegate = object : GeckoSession.ScrollDelegate {
             override fun onScrollChanged(session: GeckoSession, scrollX: Int, scrollY: Int) {
-                if (session === this@BrowserSession.session && scrollY > 2) {
-                    atTop = false
+                if (session === this@BrowserSession.session) {
+                    geckoScrollX = scrollX
+                    geckoScrollY = scrollY
+                    if (scrollY > 2) atTop = false
                 }
             }
         }
@@ -2222,6 +2326,9 @@ private class BrowserSession(
                     traceMode("pageStart")
                     capturePreDownloadSnapshot()
                     this@BrowserSession.url = url
+                    embeddedMedia = null
+                    pageMedia = null
+                    pageMediaPositionMs = 0L
                     PasswordManager.activeSuggestions = emptyList()
                     title = ""
                     thumbnail = null
@@ -2230,6 +2337,8 @@ private class BrowserSession(
                     webPlaying = false
                     focusedInputBottomRatio = null
                     atTop = true
+                    geckoScrollX = 0
+                    geckoScrollY = 0
                     hasTextSelection = false
                     webVideoPlaying = false
                     webVideoAspect = null
@@ -2412,6 +2521,15 @@ private class BrowserSession(
                         atTop = message.optBoolean("atTop", true)
                     } else if (message.optString("event") == "embedded_media") {
                         updateEmbeddedMedia(message)
+                    } else if (message.optString("event") == "page_media") {
+                        val mediaUrl = message.optString("url")
+                        val rawMime = message.optString("mime").takeIf { it.isNotBlank() }
+                        val referer = message.optString("referer").takeIf { it.isNotBlank() }
+                        if (mediaUrl.toHttpUriOrNull() != null && media == null) {
+                            val resolvedMime = BrowserNetwork.mediaMime(mediaUrl, rawMime) ?: rawMime
+                            pageMedia = MediaTarget(mediaUrl, resolvedMime, referer)
+                            pageMediaPositionMs = message.optLong("positionMs", 0L).coerceAtLeast(0L)
+                        }
                     } else if (message.optString("event") == "open_media_document") {
                         val mediaUrl = message.optString("url")
                         val rawMime = message.optString("mime").takeIf { it.isNotBlank() }
@@ -2643,6 +2761,8 @@ private class BrowserSession(
         pageFrameHandler.removeCallbacksAndMessages(null)
         PipSessionHost.stopExoForTab(id)
         embeddedMedia = null
+        pageMedia = null
+        pageMediaPositionMs = 0L
         mediaTarget = null
         attachedWebView = null
         clearPipSession()
@@ -2783,7 +2903,7 @@ private class BrowserSession(
             val stylePrefix = if ("font-family" !in preview.lowercase()) {
                 "<style>:where(html){font-family:\"Times New Roman\",Times,serif;}</style>\n"
             } else ""
-            val mediaScript = """<script>(function(){var l="";var o=window.fetch;if(o)window.fetch=function(u){try{var s=typeof u==="string"?u:(u&&u.url)||"";if(/\.(m3u8|mpd|mp4|webm|mkv|mp3|m4a|aac|ogg)(\?|$)/i.test(s))l=new URL(s,location.href).href;}catch(_){}return o.apply(this,arguments);};var x=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){try{var s=String(u||"");if(/\.(m3u8|mpd|mp4|webm|mkv|mp3|m4a|aac|ogg)(\?|$)/i.test(s))l=new URL(s,location.href).href;}catch(_){}return x.apply(this,arguments);};function r(e){var raw=e.currentSrc||e.src||(e.querySelector("source[src]")||{}).src||"";if(/^blob:/i.test(raw)&&l)return l;if(!raw)return"";try{var u=new URL(raw,location.href).href;return/^https?:\/\//i.test(u)?u:"";}catch(_){return"";}}function rectOf(e){var vw=window.innerWidth||document.documentElement.clientWidth||1;var vh=window.innerHeight||document.documentElement.clientHeight||1;var b=e.getBoundingClientRect();var h=b.height>4?b.height:Math.round(b.width*9/16);return{leftRatio:b.left/vw,topRatio:b.top/vh,widthRatio:b.width/vw,heightRatio:h/vh,visible:b.width>4&&h>4&&b.top+h>0&&b.top<vh};}function sendExo(p){window.prompt("__be_exo__",JSON.stringify(p));}function hideVideo(e){if(!(e instanceof HTMLVideoElement))return;if(!e.controls&&!e.hasAttribute("controls"))return;if(!e.dataset.beHidden){e.dataset.beHidden="1";e.style.opacity="0";e.style.pointerEvents="none";if(!e.style.minHeight&&e.getBoundingClientRect().height<20){e.style.aspectRatio="16/9";}sendExo({action:"rect",embedded:true,rect:rectOf(e)});if(window.ResizeObserver){new ResizeObserver(function(){sendExo({action:"rect",embedded:true,rect:rectOf(e)});}).observe(e);}}}var sent={};var origPlay=HTMLMediaElement.prototype.play;function h(e,f){if(!(e instanceof HTMLMediaElement))return false;if(!e.controls&&!e.hasAttribute("controls"))return false;hideVideo(e);if(!f&&!e.autoplay&&!e.hasAttribute("autoplay"))return false;var u=r(e);if(!u||sent[u])return false;sent[u]=1;setTimeout(function(){delete sent[u];},1000);try{e.pause();}catch(_){}var sEl=e.querySelector("source[type]");var t=(sEl&&sEl.getAttribute("type"))||"";sendExo({action:"play",embedded:true,url:u,mime:t,referer:"",rect:rectOf(e)});return true;}HTMLMediaElement.prototype.play=function(){if(h(this,true))return Promise.resolve();return origPlay.apply(this,arguments);};["play","playing"].forEach(function(ev){document.addEventListener(ev,function(ev2){h(ev2.target,true);},true);});document.addEventListener("loadedmetadata",function(ev){h(ev.target,false);},true);function scan(){document.querySelectorAll("video").forEach(function(el){hideVideo(el);h(el,false);});}document.addEventListener("DOMContentLoaded",scan,{once:true});window.addEventListener("resize",function(){var v=document.querySelector("video[data-be-hidden='1']");if(v)sendExo({action:"rect",embedded:true,rect:rectOf(v)});},{passive:true});window.addEventListener("scroll",function(){var v=document.querySelector("video[data-be-hidden='1']");if(v)sendExo({action:"rect",embedded:true,rect:rectOf(v)});},{passive:true});scan();})();</script>""" + "\n"
+            val mediaScript = """<script>(function(){var l="";var o=window.fetch;if(o)window.fetch=function(u){try{var s=typeof u==="string"?u:(u&&u.url)||"";if(/\.(m3u8|mpd|mp4|webm|mkv|mp3|m4a|aac|ogg)(\?|$)/i.test(s))l=new URL(s,location.href).href;}catch(_){}return o.apply(this,arguments);};var x=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){try{var s=String(u||"");if(/\.(m3u8|mpd|mp4|webm|mkv|mp3|m4a|aac|ogg)(\?|$)/i.test(s))l=new URL(s,location.href).href;}catch(_){}return x.apply(this,arguments);};var cps=".video-js,.plyr,.jwplayer,.dplayer,.art-video-player,.html5-video-player,.mejs__container,.fp-player,.flowplayer,.shaka-video-container,.clappr-player,.xgplayer,.bmpui-ui-uicontainer,.bitmovinplayer-container,.fluid_video_wrapper,[data-vjs-player],media-controller,mux-player";function isCustom(e){return Boolean(e.closest&&e.closest(cps));}function r(e){var raw=e.currentSrc||e.src||(e.querySelector("source[src]")||{}).src||"";if(/^blob:/i.test(raw)&&l)return l;if(!raw)return"";try{var u=new URL(raw,location.href).href;return/^https?:\/\//i.test(u)?u:"";}catch(_){return"";}}function rectOf(e){var vw=window.innerWidth||document.documentElement.clientWidth||1;var vh=window.innerHeight||document.documentElement.clientHeight||1;var b=e.getBoundingClientRect();var h=b.height>4?b.height:Math.round(b.width*9/16);return{leftRatio:b.left/vw,topRatio:b.top/vh,widthRatio:b.width/vw,heightRatio:h/vh,visible:b.width>4&&h>4&&b.top+h>0&&b.top<vh};}function sendExo(p){window.prompt("__be_exo__",JSON.stringify(p));}function hideVideo(e){if(!(e instanceof HTMLVideoElement))return;if(!e.controls&&!e.hasAttribute("controls"))return;if(isCustom(e))return;if(!e.dataset.beHidden){e.dataset.beHidden="1";e.style.opacity="0";e.style.pointerEvents="none";if(!e.style.minHeight&&e.getBoundingClientRect().height<20){e.style.aspectRatio="16/9";}sendExo({action:"rect",embedded:true,rect:rectOf(e)});if(window.ResizeObserver){new ResizeObserver(function(){sendExo({action:"rect",embedded:true,rect:rectOf(e)});}).observe(e);}}}var sent={};var origPlay=HTMLMediaElement.prototype.play;function h(e,f){if(!(e instanceof HTMLMediaElement))return false;if(!e.controls&&!e.hasAttribute("controls"))return false;if(isCustom(e))return false;if(!f&&!e.autoplay&&!e.hasAttribute("autoplay"))return false;var u=r(e);if(!u||sent[u])return false;sent[u]=1;setTimeout(function(){delete sent[u];},1000);try{e.pause();}catch(_){}hideVideo(e);var sEl=e.querySelector("source[type]");var t=(sEl&&sEl.getAttribute("type"))||"";sendExo({action:"play",embedded:true,url:u,mime:t,referer:"",rect:rectOf(e)});return true;}HTMLMediaElement.prototype.play=function(){if(h(this,true))return Promise.resolve();return origPlay.apply(this,arguments);};["play","playing"].forEach(function(ev){document.addEventListener(ev,function(ev2){h(ev2.target,true);},true);});document.addEventListener("loadedmetadata",function(ev){h(ev.target,false);},true);function scan(){document.querySelectorAll("video").forEach(function(el){h(el,false);});}document.addEventListener("DOMContentLoaded",scan,{once:true});window.addEventListener("resize",function(){var v=document.querySelector("video[data-be-hidden='1']");if(v)sendExo({action:"rect",embedded:true,rect:rectOf(v)});},{passive:true});document.addEventListener("scroll",function(){var v=document.querySelector("video[data-be-hidden='1']");if(v)sendExo({action:"rect",embedded:true,rect:rectOf(v)});},{passive:true,capture:true});scan();})();</script>""" + "\n"
             val prefix = stylePrefix.toByteArray(Charsets.US_ASCII)
             val scriptBytes = mediaScript.toByteArray(Charsets.US_ASCII)
             val withStyle = if (prefix.isEmpty()) {
@@ -3038,6 +3158,7 @@ private class BrowserSession(
         pageLoading = false
         progress = 100
         session.open(runtime)
+        disableGeckoPictureInPicture(session)
         if (extensionReady) startInspector(inspector)
     }
 
@@ -4510,14 +4631,33 @@ private fun BrowserContent(
                     ) {
                         val expandEmbedded = inPip || (nativeFullscreen && screen == Screen.Browser)
                         val showEmbedded = expandEmbedded || (screen == Screen.Browser && embedded.rect.visible)
-                        val widthDp = with(density) { (embedded.rect.widthRatio * geckoWidthPx).coerceAtLeast(1f).toDp() }
-                        val heightDp = with(density) { (embedded.rect.heightRatio * geckoHeightPx).coerceAtLeast(1f).toDp() }
+                        val unclippedWidthPx = kotlin.math.round(embedded.rect.widthRatio * geckoWidthPx).toInt().coerceAtLeast(1)
+                        val widthDp = with(density) { unclippedWidthPx.toDp() }
+                        val unclippedHeightPx = kotlin.math.round(embedded.rect.heightRatio * geckoHeightPx).toInt().coerceAtLeast(1)
+                        val clipHeightPx = kotlin.math.round(embedded.rect.clipHeightRatio * geckoHeightPx).toInt().coerceAtLeast(1)
+                        val clipHeightDp = with(density) { clipHeightPx.toDp() }
                         val offsetX = if (showEmbedded) kotlin.math.round(embedded.rect.leftRatio * geckoWidthPx).toInt() else -20_000
-                        val offsetY = if (showEmbedded) kotlin.math.round(embedded.rect.topRatio * geckoHeightPx).toInt() else -20_000
+                        val unclippedTopPx = kotlin.math.round(embedded.rect.topRatio * geckoHeightPx).toInt()
+                        val clipTopPx = if (showEmbedded) kotlin.math.round(embedded.rect.clipTopRatio * geckoHeightPx).toInt().coerceAtLeast(0) else -20_000
+                        val innerOffsetY = if (showEmbedded) unclippedTopPx - clipTopPx else 0
+                        val topClipped = showEmbedded && clipTopPx > unclippedTopPx + 1
+                        val bottomClipped = showEmbedded && (clipTopPx + clipHeightPx) < (unclippedTopPx + unclippedHeightPx - 1)
+                        val topLeftDp = if (topClipped) 0.dp else with(density) { (embedded.rect.topLeftRadiusRatio * geckoWidthPx).toDp() }
+                        val topRightDp = if (topClipped) 0.dp else with(density) { (embedded.rect.topRightRadiusRatio * geckoWidthPx).toDp() }
+                        val bottomRightDp = if (bottomClipped) 0.dp else with(density) { (embedded.rect.bottomRightRadiusRatio * geckoWidthPx).toDp() }
+                        val bottomLeftDp = if (bottomClipped) 0.dp else with(density) { (embedded.rect.bottomLeftRadiusRatio * geckoWidthPx).toDp() }
+                        val embeddedShape = androidx.compose.foundation.shape.RoundedCornerShape(
+                            topStart = topLeftDp,
+                            topEnd = topRightDp,
+                            bottomEnd = bottomRightDp,
+                            bottomStart = bottomLeftDp
+                        )
                         val embeddedModifier = Modifier
-                            .offset { androidx.compose.ui.unit.IntOffset(offsetX, offsetY) }
+                            .offset { androidx.compose.ui.unit.IntOffset(offsetX, clipTopPx) }
                             .width(widthDp)
-                            .height(heightDp)
+                            .height(clipHeightDp)
+                            .clip(embeddedShape)
+                            .clipToBounds()
                             .zIndex(if (showEmbedded) 5f else -1f)
                         val embeddedTarget = embedded.target
                         if (embeddedTarget == null) {
@@ -4538,11 +4678,11 @@ private fun BrowserContent(
                                     initialPositionMs = browser.mediaPositionMs,
                                     onPositionChanged = { browser.mediaPositionMs = it },
                                     onMediaCertificate = browser::updateMediaCertificate,
-                                    modifier = if (expandEmbedded) {
-                                        Modifier.fillMaxSize().zIndex(6f)
-                                    } else {
-                                        embeddedModifier
-                                    }
+                                    cornerRadiusPx = 0f,
+                                    contentWidthPx = if (expandEmbedded) -1 else unclippedWidthPx,
+                                    contentHeightPx = if (expandEmbedded) -1 else unclippedHeightPx,
+                                    contentOffsetYPx = if (expandEmbedded) 0 else innerOffsetY,
+                                    modifier = if (expandEmbedded) Modifier.fillMaxSize().zIndex(6f) else embeddedModifier
                                 )
                             }
                         }
@@ -5492,6 +5632,10 @@ private fun CertificateName(cn: String, o: String, ou: String) {
     initialPositionMs: Long = 0L,
     onPositionChanged: (Long) -> Unit = {},
     onMediaCertificate: (String, java.security.cert.X509Certificate?) -> Unit = { _, _ -> },
+    cornerRadiusPx: Float = 0f,
+    contentWidthPx: Int = -1,
+    contentHeightPx: Int = -1,
+    contentOffsetYPx: Int = 0,
     modifier: Modifier = Modifier.fillMaxSize()
 ) {
     val context = LocalContext.current
@@ -5584,15 +5728,50 @@ private fun CertificateName(cn: String, o: String, ou: String) {
         val exoInPip = PipSessionHost.exoActive && PipSessionHost.inPipMode
         AndroidView(
             factory = { viewContext ->
-                (LayoutInflater.from(viewContext).inflate(R.layout.browser_video_player, null) as PlayerView).apply {
-                    isFocusable = false
-                    isFocusableInTouchMode = false
+                android.widget.FrameLayout(viewContext).apply {
+                    clipChildren = true
+                    clipToPadding = true
+                    val pv = (LayoutInflater.from(viewContext).inflate(R.layout.browser_video_player, this, false) as PlayerView).apply {
+                        isFocusable = false
+                        isFocusableInTouchMode = false
+                    }
+                    addView(
+                        pv,
+                        android.widget.FrameLayout.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    )
                 }
             },
             modifier = Modifier.fillMaxSize(),
-            onRelease = { it.player = null },
-            update = { view ->
+            onRelease = { (it.getChildAt(0) as? PlayerView)?.player = null },
+            update = { container ->
+                val view = container.getChildAt(0) as PlayerView
                 if (view.player !== player) view.player = player
+                val targetW = if (contentWidthPx > 0) contentWidthPx else android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                val targetH = if (contentHeightPx > 0) contentHeightPx else android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                val lp = view.layoutParams
+                if (lp.width != targetW || lp.height != targetH) {
+                    lp.width = targetW
+                    lp.height = targetH
+                    view.layoutParams = lp
+                }
+                view.translationY = contentOffsetYPx.toFloat()
+                container.clipToOutline = true
+                container.outlineProvider = if (cornerRadiusPx > 0.5f) {
+                    object : android.view.ViewOutlineProvider() {
+                        override fun getOutline(v: View, outline: android.graphics.Outline) {
+                            outline.setRoundRect(0, 0, v.width, v.height, cornerRadiusPx)
+                        }
+                    }
+                } else {
+                    object : android.view.ViewOutlineProvider() {
+                        override fun getOutline(v: View, outline: android.graphics.Outline) {
+                            outline.setRect(0, 0, v.width, v.height)
+                        }
+                    }
+                }
                 view.visibility = if (exoInPip) View.GONE else View.VISIBLE
                 if (exoInPip) view.hideController()
                 view.useController = !inPip && !exoInPip
