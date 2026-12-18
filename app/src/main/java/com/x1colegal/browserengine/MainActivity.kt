@@ -4305,12 +4305,17 @@ private fun BrowserContent(
         var pullRefreshing by remember(browser.session) { mutableStateOf(false) }
         @OptIn(ExperimentalMaterial3Api::class)
         val webPullState = rememberPullToRefreshState()
-        LaunchedEffect(pullRefreshing) {
+        LaunchedEffect(browser.session, browser.url, browser.nativeHome) {
+            pullRefreshing = false
+            webPullState.snapTo(0f)
+        }
+        LaunchedEffect(pullRefreshing, browser.session) {
             if (pullRefreshing) {
                 kotlinx.coroutines.delay(350L)
                 if (media == null) {
-                    androidx.compose.runtime.snapshotFlow { browser.progress >= 100 || browser.failure != null }
-                        .first { it }
+                    androidx.compose.runtime.snapshotFlow {
+                        browser.progress >= 100 || browser.failure != null || browser.nativeHome
+                    }.first { it }
                 }
                 pullRefreshing = false
             } else {

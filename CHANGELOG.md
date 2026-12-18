@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.6
+
+- Reset `pullRefreshing` and `webPullState` (`snapTo(0f)`) when switching tabs, navigating to another URL, or returning home while a page reload is still in progress.
+
 ## 6.5
 
 - Wrap GeckoView 164+'s `mPictureInPictureHandler` in a `BundleEventListener` proxy that supplies an empty `videoDetails` bundle when missing on `GeckoView:PictureInPicture:Launch`/`Resize`, fixing the `PictureInPictureController$VideoDetails` crash while keeping `PlatformPip` / `PipActivity` working on sites like `famelack.com`.
