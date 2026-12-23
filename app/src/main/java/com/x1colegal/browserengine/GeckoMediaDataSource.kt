@@ -86,33 +86,58 @@ internal class GeckoMediaDataSource(
             }
         }
         val rangeLength = if (remaining == UNKNOWN_LENGTH) RANGE_BYTES else minOf(RANGE_BYTES, remaining)
-        val requestRange = dataSpec.httpMethod == DataSpec.HTTP_METHOD_GET && rangeLength > 0
+        val path = target.path.orEmpty()
+        val isHlsResource = path.endsWith(".m3u8", ignoreCase = true) || path.endsWith(".ts", ignoreCase = true)
+        val requestRange = !isHlsResource && dataSpec.httpMethod == DataSpec.HTTP_METHOD_GET && rangeLength > 0
         if (requestRange) request.header("Range", "bytes=$position-${position + rangeLength - 1}")
         dataSpec.httpBody?.let { body ->
             request.body(ByteBuffer.allocateDirect(body.size).apply { put(body); flip() })
         }
 
-        val next = fetch(request.build())
+        var next = fetch(request.build())
+        var status = next.statusCode
+        var usedRange = requestRange
+        if (status == 400 && requestRange && position == 0L) {
+            android.util.Log.w("BrowserEngine", "Media HTTP 400 with Range for $url, retrying without Range")
+            runCatching { next.body?.close() }
+            val retryReq = WebRequest.Builder(url).method(dataSpec.httpMethodString)
+            for ((key, value) in dataSpec.httpRequestHeaders) retryReq.header(key, value)
+            retryReq.header("User-Agent", userAgent)
+            retryReq.header("Accept-Encoding", "identity")
+            referer?.toHttpUriOrNull()?.let { origin ->
+                if (origin.httpOriginKey() == target.httpOriginKey()) {
+                    retryReq.referrer(origin.buildUpon().fragment(null).build().toString())
+                }
+            }
+            dataSpec.httpBody?.let { body ->
+                retryReq.body(ByteBuffer.allocateDirect(body.size).apply { put(body); flip() })
+            }
+            next = fetch(retryReq.build())
+            status = next.statusCode
+            usedRange = false
+        }
         onResponse?.invoke(next)
         if (resolvedUri == null) {
             resolvedUri = Uri.parse(next.uri)
             responseHeaders = next.headers.mapValues { listOf(it.value) }
         }
         stream = next.body
-        val status = next.statusCode
         when {
             status == 416 && next.header("Content-Range") == "bytes */$position" -> {
                 remaining = 0
                 chunkRemaining = 0
                 closeChunk()
             }
-            status !in 200..299 -> throw IOException("Media request returned HTTP $status")
+            status !in 200..299 -> {
+                android.util.Log.w("BrowserEngine", "Media HTTP $status for $url (range=$usedRange pos=$position)")
+                throw IOException("Media request returned HTTP $status")
+            }
             dataSpec.httpMethod == DataSpec.HTTP_METHOD_HEAD || status == 204 || status == 205 -> {
                 remaining = 0
                 chunkRemaining = 0
                 closeChunk()
             }
-            status == 206 && requestRange -> {
+            status == 206 && usedRange -> {
                 val contentRange = next.header("Content-Range")?.let(CONTENT_RANGE::matchEntire)
                     ?: throw IOException("Media response has an invalid byte range")
                 val first = contentRange.groupValues[1].toLongOrNull()
@@ -129,14 +154,25 @@ internal class GeckoMediaDataSource(
                 }
                 ranged = true
             }
-            else -> openUnranged(next)
+            else -> openUnranged(next, allowLargeStream = isHlsResource)
         }
     }
 
-    private fun openUnranged(next: WebResponse) {
+    private fun openUnranged(next: WebResponse, allowLargeStream: Boolean = false) {
         if (ranged) throw IOException("The server stopped honoring media byte ranges")
         val input = stream ?: throw IOException("Media response has no body")
         val length = next.header("Content-Length")?.toLongOrNull()?.takeIf { it >= 0 }
+        if (allowLargeStream) {
+            if (length != null) {
+                skipFully(input, position)
+                val available = (length - position).coerceAtLeast(0)
+                remaining = if (remaining == UNKNOWN_LENGTH) available else minOf(remaining, available)
+                chunkRemaining = remaining
+            } else {
+                chunkRemaining = remaining
+            }
+            return
+        }
         if (length != null && length > RANGE_BYTES || position > RANGE_BYTES) {
             throw MediaRangeRequiredException()
         }

@@ -6,4 +6,7 @@
     android:layout_height="match_parent"
     android:background="#000000"
     app:surface_type="texture_view"
+    app:resize_mode="fit"
+    app:shutter_background_color="#000000"
+    app:keep_content_on_player_reset="false"
     app:controller_layout_id="@layout/browser_video_controls" />

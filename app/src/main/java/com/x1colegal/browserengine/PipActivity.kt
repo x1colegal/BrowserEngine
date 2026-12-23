@@ -129,6 +129,8 @@ class PipActivity : Activity() {
             val view = PlayerView(this).apply {
                 useController = false
                 setBackgroundColor(android.graphics.Color.BLACK)
+                setShutterBackgroundColor(android.graphics.Color.BLACK)
+                setKeepContentOnPlayerReset(false)
             }
             playerView = view
             setContentView(view)
@@ -137,12 +139,6 @@ class PipActivity : Activity() {
             if (sharedExo != null) {
                 borrowedExo = true
                 val listener = object : Player.Listener {
-                    override fun onPlayerError(error: com.google.android.exoplayer2.PlaybackException) {
-                        if (error.errorCode == com.google.android.exoplayer2.PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
-                            sharedExo.seekToDefaultPosition()
-                            sharedExo.prepare()
-                        }
-                    }
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         updateParams()
                     }

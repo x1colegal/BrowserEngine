@@ -5600,7 +5600,7 @@ private fun CertificateName(cn: String, o: String, ou: String) {
             )
         }
         if (url.scheme.equals("http", true)) {
-            Text("No Encryption HTTP Connection", color = MaterialTheme.colorScheme.error)
+            Text("Unencrypted HTTP connection", color = MaterialTheme.colorScheme.error)
             Text("Your Connection is not encrypted")
         } else {
             if (field("state") == "weak" || field("state") == "broken") {
@@ -5686,21 +5686,59 @@ private fun CertificateName(cn: String, o: String, ou: String) {
                     trackSelectionParameters = trackSelectionParameters.buildUpon()
                         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                         .build()
+                    val retryHandler = android.os.Handler(android.os.Looper.getMainLooper())
+                    var retryCount = 0
+                    var pendingRetry: Runnable? = null
                     addListener(object : Player.Listener {
                         override fun onTracksChanged(current: Tracks) {
                             tracks = current
                             selectBestTracks(this@apply, current)
                         }
+                        override fun onPlaybackStateChanged(playbackState: Int) {
+                            if (playbackState == Player.STATE_READY) {
+                                retryCount = 0
+                                failure = null
+                                pendingRetry?.let(retryHandler::removeCallbacks)
+                                pendingRetry = null
+                            }
+                        }
                         override fun onPlayerError(error: PlaybackException) {
+                            val rangeMsg = generateSequence(error as Throwable) { it.cause }
+                                .filterIsInstance<MediaRangeRequiredException>().firstOrNull()?.message
+                            if (rangeMsg != null) {
+                                failure = rangeMsg
+                                return
+                            }
                             if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                                android.util.Log.w("BrowserEngine", "ExoPlayer behind live window, auto-recovering")
                                 seekToDefaultPosition()
                                 prepare()
                                 return
                             }
-                            android.util.Log.e("BrowserEngine", "ExoPlayer playback failed: ${error.errorCodeName}")
-                            failure = generateSequence(error as Throwable) { it.cause }
-                                .filterIsInstance<MediaRangeRequiredException>().firstOrNull()?.message
-                                ?: error.errorCodeName
+                            retryCount++
+                            if (retryCount <= 12) {
+                                val delayMs = (retryCount * 500L).coerceAtMost(3_000L)
+                                val resumePlay = playWhenReady
+                                val isLive = isCurrentMediaItemLive || isCurrentMediaItemDynamic
+                                val resumePos = currentPosition.coerceAtLeast(0L)
+                                android.util.Log.w("BrowserEngine", "ExoPlayer error ${error.errorCodeName}, auto-recover #$retryCount in ${delayMs}ms")
+                                pendingRetry?.let(retryHandler::removeCallbacks)
+                                val r = Runnable {
+                                    pendingRetry = null
+                                    if (isLive) {
+                                        seekToDefaultPosition()
+                                    } else if (resumePos > 0L) {
+                                        seekTo(resumePos)
+                                    }
+                                    prepare()
+                                    playWhenReady = resumePlay
+                                }
+                                pendingRetry = r
+                                retryHandler.postDelayed(r, delayMs)
+                                return
+                            }
+                            android.util.Log.e("BrowserEngine", "ExoPlayer playback failed after retries: ${error.errorCodeName}")
+                            failure = error.errorCodeName
                         }
                         override fun onVideoSizeChanged(size: com.google.android.exoplayer2.video.VideoSize) {
                             if (size.width > 0 && size.height > 0) {

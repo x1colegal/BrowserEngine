@@ -2,9 +2,11 @@
 
 ## 6.7
 
-- Auto-recover from ExoPlayer `ERROR_CODE_BEHIND_LIVE_WINDOW` by calling `seekToDefaultPosition()` and `prepare()` instead of displaying an error screen.
+- Auto-recover from ExoPlayer errors (including `ERROR_CODE_BEHIND_LIVE_WINDOW` and transient network/HTTP errors) with backoff instead of immediately showing an error screen, disable `Range` headers for `.m3u8`/`.ts` requests, and retry HTTP `400` media requests without `Range` in `GeckoMediaDataSource`.
 - Reuse the active `ExoPlayer` instance directly in `PipActivity` instead of creating a second player, preserving exact frame, tracks, and live/DVR position across PiP enter/exit with zero re-buffering.
 - Keep `PlayerControlView` controls and the tracks dialog accessible on the main player view while ExoPlayer is playing in PiP (without stealing the PiP video surface).
+- Prevent stretching the last frame during player reset/recovery (`keep_content_on_player_reset="false"`, `shutter_background_color="#000000"`, `resize_mode="fit"`).
+- Reword `"No Encryption HTTP Connection"` to `"Unencrypted HTTP connection"`.
 
 ## 6.6
 
