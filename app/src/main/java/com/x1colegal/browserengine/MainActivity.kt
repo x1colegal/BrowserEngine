@@ -503,24 +503,28 @@ class MainActivity : ComponentActivity() {
         val playing = exo?.let { it.isPlaying || it.playWhenReady } ?: false
         if (requirePlaying && !playing) return false
         val posMs = (exo?.currentPosition?.takeIf { it > 0L } ?: tab.mediaPositionMs).coerceAtLeast(0L)
+        val isLive = exo?.let { it.isCurrentMediaItemLive || it.isCurrentMediaItemDynamic } ?: false
+        val behindLiveMs = if (isLive && exo != null && exo.duration > 0L) {
+            (exo.duration - exo.currentPosition).coerceAtLeast(0L)
+        } else {
+            -1L
+        }
         tab.mediaPositionMs = posMs
         val aspect = aspectOverride ?: exo?.videoSize?.let { size ->
             if (size.width > 0 && size.height > 0) {
                 videoAspect((size.width * size.pixelWidthHeightRatio).toLong(), size.height.toLong())
             } else null
         } ?: Rational(16, 9)
-        exo?.pause()
         PipSessionHost.aspect = aspect
         val launchId = java.util.UUID.randomUUID().toString()
         PipSessionHost.exoTabId = tab.id
         PipSessionHost.exoLaunchId = launchId
+        PipSessionHost.exoPlayer = exo as? com.google.android.exoplayer2.ExoPlayer
         PipSessionHost.exoTrackSelectionParameters = exo?.trackSelectionParameters
         PipSessionHost.onExoClosed = { closedPos, wasPlaying ->
             if (closedPos > 0L) tab.mediaPositionMs = closedPos
             nativePlayer?.takeIf { browser.current === tab && (tab.media == mediaTarget || tab.embeddedMedia?.target == mediaTarget) }?.let { p ->
-                val userResumedMain = p.playWhenReady || p.isPlaying
-                if (closedPos > 0L) p.seekTo(closedPos)
-                if (userResumedMain || wasPlaying) {
+                if (wasPlaying) {
                     p.play()
                 } else {
                     p.pause()
@@ -536,6 +540,8 @@ class MainActivity : ComponentActivity() {
             putExtra("referer", mediaTarget.referer)
             putExtra("exoLaunchId", launchId)
             putExtra("positionMs", posMs)
+            putExtra("behindLiveMs", behindLiveMs)
+            putExtra("isLive", isLive)
             putExtra("playing", playing)
         }
         fun launch(): Boolean {
@@ -5686,6 +5692,11 @@ private fun CertificateName(cn: String, o: String, ou: String) {
                             selectBestTracks(this@apply, current)
                         }
                         override fun onPlayerError(error: PlaybackException) {
+                            if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                                seekToDefaultPosition()
+                                prepare()
+                                return
+                            }
                             android.util.Log.e("BrowserEngine", "ExoPlayer playback failed: ${error.errorCodeName}")
                             failure = generateSequence(error as Throwable) { it.cause }
                                 .filterIsInstance<MediaRangeRequiredException>().firstOrNull()?.message
@@ -5717,7 +5728,9 @@ private fun CertificateName(cn: String, o: String, ou: String) {
             override fun onStop(owner: LifecycleOwner) {
                 val pos = player.currentPosition.coerceAtLeast(0L)
                 if (pos > 0L) onPositionChanged(pos)
-                player.pause()
+                if (PipSessionHost.exoPlayer !== player) {
+                    player.pause()
+                }
             }
         }
         lifecycle.addObserver(observer)
@@ -5753,7 +5766,8 @@ private fun CertificateName(cn: String, o: String, ou: String) {
             onRelease = { (it.getChildAt(0) as? PlayerView)?.player = null },
             update = { container ->
                 val view = container.getChildAt(0) as PlayerView
-                if (view.player !== player) view.player = player
+                val desiredPlayer = if (exoInPip) null else player
+                if (view.player !== desiredPlayer) view.player = desiredPlayer
                 val targetW = if (contentWidthPx > 0) contentWidthPx else android.view.ViewGroup.LayoutParams.MATCH_PARENT
                 val targetH = if (contentHeightPx > 0) contentHeightPx else android.view.ViewGroup.LayoutParams.MATCH_PARENT
                 val lp = view.layoutParams
@@ -5804,13 +5818,51 @@ private fun CertificateName(cn: String, o: String, ou: String) {
         )
         if (exoInPip) {
             Box(
-                Modifier.fillMaxSize().background(Color.Black).clickable { PipSessionHost.closePip?.invoke() },
-                contentAlignment = Alignment.Center
+                Modifier.fillMaxSize().background(Color.Black).clickable { PipSessionHost.closePip?.invoke() }
             ) {
-                Text("Playing on PiP", color = Color.White, style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Playing on PiP",
+                    Modifier.align(Alignment.Center),
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleMedium
+                )
+                AndroidView(
+                    factory = { viewContext ->
+                        (LayoutInflater.from(viewContext).inflate(R.layout.browser_video_controls_pip, null, false)
+                            as com.google.android.exoplayer2.ui.PlayerControlView).apply {
+                            isFocusable = false
+                            isFocusableInTouchMode = false
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                    onRelease = { it.player = null },
+                    update = { ctrl ->
+                        if (ctrl.player !== player) ctrl.player = player
+                        ctrl.show()
+                        ctrl.findViewById<ImageButton>(R.id.browser_exo_tracks).setOnClickListener {
+                            val now = android.os.SystemClock.uptimeMillis()
+                            if (showTracks) {
+                                showTracks = false
+                            } else if (now - lastTracksDismissAtMs > 300L) {
+                                showTracks = true
+                            }
+                        }
+                        ctrl.findViewById<ImageButton>(R.id.browser_exo_fullscreen).apply {
+                            setImageResource(if (fullscreen) com.google.android.exoplayer2.ui.R.drawable.exo_ic_fullscreen_exit
+                                else com.google.android.exoplayer2.ui.R.drawable.exo_ic_fullscreen_enter)
+                            contentDescription = ctrl.context.getString(if (fullscreen) R.string.video_exit_fullscreen
+                                else R.string.video_enter_fullscreen)
+                            setOnClickListener { toggleFullscreen() }
+                        }
+                        ctrl.findViewById<ImageButton>(R.id.browser_exo_pip).apply {
+                            visibility = View.VISIBLE
+                            setOnClickListener { PipSessionHost.closePip?.invoke() }
+                        }
+                    }
+                )
             }
         }
-        if (!inPip && !exoInPip && showTracks) {
+        if (!inPip && showTracks) {
             VideoTracksDialog(player, tracks, streamStats) {
                 lastTracksDismissAtMs = android.os.SystemClock.uptimeMillis()
                 showTracks = false

@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.7
+
+- Auto-recover from ExoPlayer `ERROR_CODE_BEHIND_LIVE_WINDOW` by calling `seekToDefaultPosition()` and `prepare()` instead of displaying an error screen.
+- Reuse the active `ExoPlayer` instance directly in `PipActivity` instead of creating a second player, preserving exact frame, tracks, and live/DVR position across PiP enter/exit with zero re-buffering.
+- Keep `PlayerControlView` controls and the tracks dialog accessible on the main player view while ExoPlayer is playing in PiP (without stealing the PiP video surface).
+
 ## 6.6
 
 - Reset `pullRefreshing` and `webPullState` (`snapTo(0f)`) when switching tabs, navigating to another URL, or returning home while a page reload is still in progress.

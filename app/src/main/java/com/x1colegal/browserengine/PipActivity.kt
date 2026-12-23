@@ -34,12 +34,14 @@ internal object PipSessionHost {
     var exoActive by mutableStateOf(false)
     var exoTabId: Long? = null
     var exoLaunchId: String? = null
+    var exoPlayer: ExoPlayer? = null
     var exoTrackSelectionParameters: com.google.android.exoplayer2.trackselection.TrackSelectionParameters? = null
     var stopExo: (() -> Unit)? = null
     var onAction: ((Boolean) -> Unit)? = null
     var onClosed: ((Boolean) -> Unit)? = null
     var onWebPipEntered: (() -> Unit)? = null
     var onExoClosed: ((Long, Boolean) -> Unit)? = null
+    var exoClosedBehindLiveMs: Long = -1L
     var closePip: (() -> Unit)? = null
     var activeActivity: java.lang.ref.WeakReference<PipActivity>? = null
     var inPipMode by mutableStateOf(false)
@@ -50,6 +52,7 @@ internal object PipSessionHost {
         if (stop == null) {
             exoTabId = null
             exoLaunchId = null
+            exoPlayer = null
             exoTrackSelectionParameters = null
         } else {
             stop()
@@ -60,6 +63,8 @@ internal object PipSessionHost {
 class PipActivity : Activity() {
     private var ownsPip = false
     private var player: ExoPlayer? = null
+    private var borrowedExo = false
+    private var sharedExoListener: Player.Listener? = null
     private var playerView: PlayerView? = null
     private var geckoView: GeckoView? = null
     private var attachedSession: GeckoSession? = null
@@ -118,6 +123,8 @@ class PipActivity : Activity() {
         if (url != null) {
             val mime = intent.getStringExtra("mime")?.takeIf { it.isNotBlank() }
             val positionMs = intent.getLongExtra("positionMs", 0L).coerceAtLeast(0L)
+            val behindLiveMs = intent.getLongExtra("behindLiveMs", -1L)
+            val isLiveIntent = intent.getBooleanExtra("isLive", false)
             val initialPlaying = intent.getBooleanExtra("playing", true)
             val view = PlayerView(this).apply {
                 useController = false
@@ -126,51 +133,83 @@ class PipActivity : Activity() {
             playerView = view
             setContentView(view)
 
-            PlaybackPreferences.load(this)
-            val renderersFactory = PlaybackPreferences.createRenderersFactory(this)
-            val executor = org.mozilla.geckoview.GeckoWebExecutor(BrowserRuntime.get(applicationContext))
-            val agent = intent.getStringExtra("userAgent") ?: BrowserNetwork.agent(false)
-            val referer = intent.getStringExtra("referer")
-            val dataSource = geckoPlaybackDataSource(this, executor, agent, referer)
-            val exo = ExoPlayer.Builder(this, renderersFactory)
-                .setSeekBackIncrementMs(10_000)
-                .setSeekForwardIncrementMs(10_000)
-                .setMediaSourceFactory(com.google.android.exoplayer2.source.DefaultMediaSourceFactory(dataSource))
-                .build().apply {
-                trackSelectionParameters = PipSessionHost.exoTrackSelectionParameters
-                    ?: trackSelectionParameters.buildUpon()
-                        .setTrackTypeDisabled(com.google.android.exoplayer2.C.TRACK_TYPE_TEXT, true)
-                        .build()
-                setMediaItem(
-                    MediaItem.Builder()
-                        .setUri(url)
-                        .apply { if (mime != null) setMimeType(mime) }
-                        .build(),
-                    positionMs
-                )
-                playWhenReady = initialPlaying
-                var appliedInitialSeek = positionMs <= 0L
-                addListener(object : Player.Listener {
-                    override fun onTracksChanged(current: com.google.android.exoplayer2.Tracks) {
-                        selectBestTracks(this@apply, current)
+            val sharedExo = PipSessionHost.exoPlayer
+            if (sharedExo != null) {
+                borrowedExo = true
+                val listener = object : Player.Listener {
+                    override fun onPlayerError(error: com.google.android.exoplayer2.PlaybackException) {
+                        if (error.errorCode == com.google.android.exoplayer2.PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                            sharedExo.seekToDefaultPosition()
+                            sharedExo.prepare()
+                        }
                     }
                     override fun onPlaybackStateChanged(playbackState: Int) {
-                        if (playbackState == Player.STATE_READY && !appliedInitialSeek) {
-                            appliedInitialSeek = true
-                            if (currentPosition < positionMs - 1_500L && isCurrentMediaItemSeekable) {
-                                seekTo(positionMs)
-                            }
-                        }
                         updateParams()
                     }
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
                         updateParams()
                     }
-                })
-                prepare()
+                }
+                sharedExoListener = listener
+                sharedExo.addListener(listener)
+                player = sharedExo
+                view.player = sharedExo
+            } else {
+                PlaybackPreferences.load(this)
+                val renderersFactory = PlaybackPreferences.createRenderersFactory(this)
+                val executor = org.mozilla.geckoview.GeckoWebExecutor(BrowserRuntime.get(applicationContext))
+                val agent = intent.getStringExtra("userAgent") ?: BrowserNetwork.agent(false)
+                val referer = intent.getStringExtra("referer")
+                val dataSource = geckoPlaybackDataSource(this, executor, agent, referer)
+                val exo = ExoPlayer.Builder(this, renderersFactory)
+                    .setSeekBackIncrementMs(10_000)
+                    .setSeekForwardIncrementMs(10_000)
+                    .setMediaSourceFactory(com.google.android.exoplayer2.source.DefaultMediaSourceFactory(dataSource))
+                    .build().apply {
+                    trackSelectionParameters = PipSessionHost.exoTrackSelectionParameters
+                        ?: trackSelectionParameters.buildUpon()
+                            .setTrackTypeDisabled(com.google.android.exoplayer2.C.TRACK_TYPE_TEXT, true)
+                            .build()
+                    setMediaItem(
+                        MediaItem.Builder()
+                            .setUri(url)
+                            .apply { if (mime != null) setMimeType(mime) }
+                            .build(),
+                        positionMs
+                    )
+                    playWhenReady = initialPlaying
+                    var appliedInitialSeek = positionMs <= 0L && behindLiveMs < 0L
+                    addListener(object : Player.Listener {
+                        override fun onTracksChanged(current: com.google.android.exoplayer2.Tracks) {
+                            selectBestTracks(this@apply, current)
+                        }
+                        override fun onPlayerError(error: com.google.android.exoplayer2.PlaybackException) {
+                            if (error.errorCode == com.google.android.exoplayer2.PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                                seekToDefaultPosition()
+                                prepare()
+                            }
+                        }
+                        override fun onPlaybackStateChanged(playbackState: Int) {
+                            if (playbackState == Player.STATE_READY && !appliedInitialSeek) {
+                                appliedInitialSeek = true
+                                if ((isLiveIntent || isCurrentMediaItemLive || isCurrentMediaItemDynamic) && behindLiveMs >= 0L && duration > 0L) {
+                                    val targetPos = (duration - behindLiveMs).coerceIn(0L, duration)
+                                    if (isCurrentMediaItemSeekable) seekTo(targetPos)
+                                } else if (currentPosition < positionMs - 1_500L && isCurrentMediaItemSeekable) {
+                                    seekTo(positionMs)
+                                }
+                            }
+                            updateParams()
+                        }
+                        override fun onIsPlayingChanged(isPlaying: Boolean) {
+                            updateParams()
+                        }
+                    })
+                    prepare()
+                }
+                player = exo
+                view.player = exo
             }
-            player = exo
-            view.player = exo
             PipSessionHost.exoActive = true
             PipSessionHost.stopExo = {
                 finishAndRemoveTask()
@@ -378,6 +417,7 @@ class PipActivity : Activity() {
         PipSessionHost.exoActive = false
         PipSessionHost.exoTabId = null
         PipSessionHost.exoLaunchId = null
+        PipSessionHost.exoPlayer = null
         PipSessionHost.stopExo = null
         PipSessionHost.onAction = null
         PipSessionHost.onClosed = null
@@ -399,13 +439,25 @@ class PipActivity : Activity() {
         attachedSession = null
         geckoView = null
         player?.let { exo ->
+            sharedExoListener?.let { exo.removeListener(it) }
+            sharedExoListener = null
             val pos = exo.currentPosition.coerceAtLeast(0L)
-            val wasPlaying = exo.isPlaying || exo.playWhenReady
+            val isLive = exo.isCurrentMediaItemLive || exo.isCurrentMediaItemDynamic
+            PipSessionHost.exoClosedBehindLiveMs = if (isLive && exo.duration > 0L) {
+                (exo.duration - pos).coerceAtLeast(0L)
+            } else {
+                -1L
+            }
+            val wasPlaying = if (borrowedExo && closedByUser) false else (exo.isPlaying || exo.playWhenReady)
             onExoClosed?.invoke(pos, wasPlaying)
+            PipSessionHost.exoClosedBehindLiveMs = -1L
         }
         playerView?.player = null
-        player?.release()
+        if (!borrowedExo) {
+            player?.release()
+        }
         player = null
+        borrowedExo = false
         mediaSession?.isActive = false
         mediaSession?.release()
         mediaSession = null
