@@ -1,5 +1,10 @@
 # Changelog
 
+## 6.8
+
+- Do not pause the shared `ExoPlayer` in `MainActivity.onStop()` when `PipActivity` is actively playing it in PiP.
+- Remove leftover `PipSessionHost.closePip?.invoke()` calls in `pipPlayerListener` so pressing Play in the app or PiP controls keeps playing inside PiP instead of closing it.
+
 ## 6.7
 
 - Auto-recover from ExoPlayer errors (including `ERROR_CODE_BEHIND_LIVE_WINDOW` and transient network/HTTP errors) with backoff instead of immediately showing an error screen, disable `Range` headers for `.m3u8`/`.ts` requests, and retry HTTP `400` media requests without `Range` in `GeckoMediaDataSource`.

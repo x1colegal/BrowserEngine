@@ -193,15 +193,9 @@ class MainActivity : ComponentActivity() {
     private var pipAspect = Rational(16, 9)
     private val pipPlayerListener = object : Player.Listener {
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-            if (playWhenReady && PipSessionHost.exoActive) {
-                PipSessionHost.closePip?.invoke()
-            }
             updatePipControls()
         }
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            if (isPlaying && PipSessionHost.exoActive) {
-                PipSessionHost.closePip?.invoke()
-            }
             updatePipControls()
         }
         override fun onAvailableCommandsChanged(availableCommands: Player.Commands) = updatePipControls()
@@ -442,7 +436,9 @@ class MainActivity : ComponentActivity() {
         foregroundExperimentCheck?.cancel()
         foregroundExperimentCheck = null
         if (!isInPictureInPictureMode && !isChangingConfigurations) {
-            nativePlayer?.pause()
+            if (!PipSessionHost.exoActive && (PipSessionHost.exoPlayer == null || PipSessionHost.exoPlayer !== nativePlayer)) {
+                nativePlayer?.pause()
+            }
             browser.current?.let { tab ->
                 if (tab.pipSession == null && !tab.pendingClonedPip) {
                     tab.sendWebPipAction("pause", false)
