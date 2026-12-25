@@ -35,6 +35,7 @@ internal object PipSessionHost {
     var exoTabId: Long? = null
     var exoLaunchId: String? = null
     var exoPlayer: ExoPlayer? = null
+    var exoDetachedFromMain: Boolean = false
     var exoTrackSelectionParameters: com.google.android.exoplayer2.trackselection.TrackSelectionParameters? = null
     var stopExo: (() -> Unit)? = null
     var onAction: ((Boolean) -> Unit)? = null
@@ -53,6 +54,7 @@ internal object PipSessionHost {
             exoTabId = null
             exoLaunchId = null
             exoPlayer = null
+            exoDetachedFromMain = false
             exoTrackSelectionParameters = null
         } else {
             stop()
@@ -409,11 +411,13 @@ class PipActivity : Activity() {
         val onClosed = PipSessionHost.onClosed
         val onExoClosed = PipSessionHost.onExoClosed
         val wasHostingSession = attachedSession != null && PipSessionHost.session === attachedSession
+        val detachedFromMain = PipSessionHost.exoDetachedFromMain
         PipSessionHost.session = null
         PipSessionHost.exoActive = false
         PipSessionHost.exoTabId = null
         PipSessionHost.exoLaunchId = null
         PipSessionHost.exoPlayer = null
+        PipSessionHost.exoDetachedFromMain = false
         PipSessionHost.stopExo = null
         PipSessionHost.onAction = null
         PipSessionHost.onClosed = null
@@ -449,7 +453,7 @@ class PipActivity : Activity() {
             PipSessionHost.exoClosedBehindLiveMs = -1L
         }
         playerView?.player = null
-        if (!borrowedExo) {
+        if (!borrowedExo || detachedFromMain) {
             player?.release()
         }
         player = null

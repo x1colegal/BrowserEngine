@@ -4435,7 +4435,8 @@ private fun BrowserContent(
                             { nativeFullscreen = !nativeFullscreen }, onNativePlayer,
                             initialPositionMs = browser.mediaPositionMs,
                             onPositionChanged = { browser.mediaPositionMs = it },
-                            onMediaCertificate = browser::updateMediaCertificate
+                            onMediaCertificate = browser::updateMediaCertificate,
+                            tabId = browser.id
                         )
                     }
                 }
@@ -4689,6 +4690,7 @@ private fun BrowserContent(
                                     contentWidthPx = if (expandEmbedded) -1 else unclippedWidthPx,
                                     contentHeightPx = if (expandEmbedded) -1 else unclippedHeightPx,
                                     contentOffsetYPx = if (expandEmbedded) 0 else innerOffsetY,
+                                    tabId = browser.id,
                                     modifier = if (expandEmbedded) Modifier.fillMaxSize().zIndex(6f) else embeddedModifier
                                 )
                             }
@@ -5643,6 +5645,7 @@ private fun CertificateName(cn: String, o: String, ou: String) {
     contentWidthPx: Int = -1,
     contentHeightPx: Int = -1,
     contentOffsetYPx: Int = 0,
+    tabId: Long = -1L,
     modifier: Modifier = Modifier.fillMaxSize()
 ) {
     val context = LocalContext.current
@@ -5653,7 +5656,21 @@ private fun CertificateName(cn: String, o: String, ou: String) {
     var showTracks by remember(target) { mutableStateOf(false) }
     var lastTracksDismissAtMs by remember(target) { mutableStateOf(0L) }
     val streamStats = remember(target) { ExoStreamStats() }
-    val player = remember(target, desktop) {
+    val player = remember(target, desktop, tabId) {
+        val reused = PipSessionHost.exoPlayer?.takeIf {
+            PipSessionHost.exoActive && (tabId < 0L || PipSessionHost.exoTabId == tabId)
+        }
+        if (reused != null) {
+            PipSessionHost.exoDetachedFromMain = false
+            tracks = reused.currentTracks
+            reused.videoSize.let { size ->
+                if (size.width > 0 && size.height > 0) {
+                    val width = (size.width * size.pixelWidthHeightRatio).toLong()
+                    aspect = videoAspect(width, size.height.toLong())
+                }
+            }
+            return@remember reused
+        }
         runCatching {
             val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
             val resolvedPlayUrl = resolveLocalPlaybackUri(context, target.playUrl)
@@ -5773,7 +5790,11 @@ private fun CertificateName(cn: String, o: String, ou: String) {
             if (pos > 0L) onPositionChanged(pos)
             lifecycle.removeObserver(observer)
             onNativePlayer(null)
-            player.release()
+            if (PipSessionHost.exoActive && PipSessionHost.exoPlayer === player) {
+                PipSessionHost.exoDetachedFromMain = true
+            } else {
+                player.release()
+            }
         }
     }
     Box(modifier.background(Color.Black)) {

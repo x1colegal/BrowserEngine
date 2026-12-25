@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.9
+
+- Keep the shared `ExoPlayer` alive in `PipActivity` when opening or switching tabs instead of calling `player.release()` in `VideoPlayer`'s `onDispose`, and reattach the existing PiP player when returning to the tab (`PipSessionHost.exoDetachedFromMain`). Only release it in `PipActivity.onDestroy()` if detached from the main tab.
+
 ## 6.8
 
 - Do not pause the shared `ExoPlayer` in `MainActivity.onStop()` when `PipActivity` is actively playing it in PiP.
