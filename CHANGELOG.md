@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.10
+
+- Reuse saved HTTP Authentication credentials from the page/host (`http_auth` prefs) as a `Basic` `Authorization` header in `GeckoMediaDataSource`, allowing ExoPlayer to play videos opened from HTTP-Auth-protected pages.
+- Prompt for HTTP Authentication credentials via the existing `pendingHttpAuth` dialog when opening a direct media file that returns HTTP `401`, then automatically retry playback once signed in.
+- Key `onAuthPrompt` saved credentials by `prompt.authOptions.uri`'s host when available so auth prompts for embedded/media origins match properly.
+- Add native Compose dialogs for website `alert()`, `confirm()`, and `prompt()` (`onAlertPrompt`, `onButtonPrompt`, `onTextPrompt`) alongside existing single/multi-select list dialogs (`onChoicePrompt`).
+
 ## 6.9
 
 - Keep the shared `ExoPlayer` alive in `PipActivity` when opening or switching tabs instead of calling `player.release()` in `VideoPlayer`'s `onDispose`, and reattach the existing PiP player when returning to the tab (`PipSessionHost.exoDetachedFromMain`). Only release it in `PipActivity.onDestroy()` if detached from the main tab.

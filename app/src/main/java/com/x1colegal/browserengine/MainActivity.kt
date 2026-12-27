@@ -2015,7 +2015,9 @@ private class BrowserSession(
                 prompt: GeckoSession.PromptDelegate.AuthPrompt
             ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
                 val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
-                val host = url.toHttpUriOrNull()?.httpHost ?: "site"
+                val host = prompt.authOptions.uri?.toHttpUriOrNull()?.httpHost
+                    ?: url.toHttpUriOrNull()?.httpHost
+                    ?: "site"
                 val message = prompt.message.orEmpty()
                 val key = host
                 pendingHttpAuth = PendingHttpAuth(
@@ -2034,10 +2036,42 @@ private class BrowserSession(
                 return result
             }
 
+            override fun onAlertPrompt(
+                session: GeckoSession,
+                prompt: GeckoSession.PromptDelegate.AlertPrompt
+            ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
+                val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                val host = url.toHttpUriOrNull()?.httpHost ?: "This page"
+                pendingSiteDialog = PendingSiteDialog(
+                    title = formatPromptTitle(prompt.title, host),
+                    message = prompt.message.orEmpty(),
+                    showCancel = false,
+                    onConfirm = { result.complete(prompt.dismiss()) },
+                    onDismiss = { result.complete(prompt.dismiss()) }
+                )
+                return result
+            }
+
+            override fun onButtonPrompt(
+                session: GeckoSession,
+                prompt: GeckoSession.PromptDelegate.ButtonPrompt
+            ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
+                val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                val host = url.toHttpUriOrNull()?.httpHost ?: "This page"
+                pendingSiteDialog = PendingSiteDialog(
+                    title = formatPromptTitle(prompt.title, host),
+                    message = prompt.message.orEmpty(),
+                    showCancel = true,
+                    onConfirm = { result.complete(prompt.confirm(GeckoSession.PromptDelegate.ButtonPrompt.Type.POSITIVE)) },
+                    onDismiss = { result.complete(prompt.confirm(GeckoSession.PromptDelegate.ButtonPrompt.Type.NEGATIVE)) }
+                )
+                return result
+            }
+
             override fun onTextPrompt(
                 session: GeckoSession,
                 prompt: GeckoSession.PromptDelegate.TextPrompt
-            ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? {
+            ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
                 if (prompt.message == "__be_exo__") {
                     val payload = runCatching { JSONObject(prompt.defaultValue.orEmpty()) }.getOrNull()
                     if (payload != null) {
@@ -2056,7 +2090,18 @@ private class BrowserSession(
                     }
                     return GeckoResult.fromValue(prompt.confirm(""))
                 }
-                return null
+                val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                val host = url.toHttpUriOrNull()?.httpHost ?: "This page"
+                pendingSiteDialog = PendingSiteDialog(
+                    title = formatPromptTitle(prompt.title, host),
+                    message = prompt.message.orEmpty(),
+                    showCancel = true,
+                    isTextInput = true,
+                    initialText = prompt.defaultValue.orEmpty(),
+                    onConfirm = { text -> result.complete(prompt.confirm(text)) },
+                    onDismiss = { result.complete(prompt.dismiss()) }
+                )
+                return result
             }
 
             override fun onFilePrompt(
@@ -2094,7 +2139,7 @@ private class BrowserSession(
                 }
                 val multiple = prompt.type == GeckoSession.PromptDelegate.ChoicePrompt.Type.MULTIPLE
                 pendingChoicePrompt = PendingChoicePrompt(
-                    title = prompt.title?.takeIf { it.isNotBlank() } ?: prompt.message?.takeIf { it.isNotBlank() } ?: "Select an option",
+                    title = formatPromptTitle(prompt.title?.takeIf { it.isNotBlank() } ?: prompt.message, "Select an option"),
                     multiple = multiple,
                     options = flat,
                     onConfirmSingle = { id -> result.complete(prompt.confirm(id)) },
@@ -2915,9 +2960,11 @@ private class BrowserSession(
             } else {
                 prefix + bytes
             }
+            val charset = declaredCharset ?: Charsets.UTF_8
             val bodyCloseIdx = preview.lowercase().lastIndexOf("</body>")
             if (bodyCloseIdx >= 0) {
-                val offset = bodyCloseIdx + if (prefix.isNotEmpty()) prefix.size else 0
+                val bytePos = preview.substring(0, bodyCloseIdx).toByteArray(charset).size
+                val offset = (if (hasUtf8Bom && prefix.isNotEmpty()) bytePos + prefix.size else bytePos + prefix.size)
                 if (offset in 0..withStyle.size) {
                     withStyle.copyOfRange(0, offset) + scriptBytes + withStyle.copyOfRange(offset, withStyle.size)
                 } else withStyle + scriptBytes
@@ -3625,6 +3672,45 @@ private fun BrowserScreen(
                     auth.onDismiss()
                 }) { Text("Cancel") }
             }
+        )
+    }
+    pendingSiteDialog?.let { dlg ->
+        var textInput by remember(dlg) { mutableStateOf(dlg.initialText) }
+        AlertDialog(
+            onDismissRequest = {
+                pendingSiteDialog = null
+                dlg.onDismiss()
+            },
+            title = { Text(dlg.title) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (dlg.message.isNotBlank()) {
+                        Text(dlg.message)
+                    }
+                    if (dlg.isTextInput) {
+                        OutlinedTextField(
+                            value = textInput,
+                            onValueChange = { textInput = it },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingSiteDialog = null
+                    dlg.onConfirm(textInput)
+                }) { Text("OK") }
+            },
+            dismissButton = if (dlg.showCancel) {
+                {
+                    TextButton(onClick = {
+                        pendingSiteDialog = null
+                        dlg.onDismiss()
+                    }) { Text("Cancel") }
+                }
+            } else null
         )
     }
     pendingChoicePrompt?.let { choice ->
@@ -5716,6 +5802,30 @@ private fun CertificateName(cn: String, o: String, ou: String) {
                             }
                         }
                         override fun onPlayerError(error: PlaybackException) {
+                            val authEx = generateSequence(error as Throwable) { it.cause }
+                                .filterIsInstance<MediaAuthRequiredException>().firstOrNull()
+                            if (authEx != null) {
+                                val resumePlay = playWhenReady
+                                val resumePos = currentPosition.coerceAtLeast(0L)
+                                pendingHttpAuth = PendingHttpAuth(
+                                    key = authEx.host,
+                                    host = authEx.host,
+                                    message = authEx.realm,
+                                    initialUser = "",
+                                    initialPass = "",
+                                    onConfirm = { _, _ ->
+                                        failure = null
+                                        retryCount = 0
+                                        if (resumePos > 0L) seekTo(resumePos)
+                                        prepare()
+                                        playWhenReady = resumePlay
+                                    },
+                                    onDismiss = {
+                                        failure = "Authentication required"
+                                    }
+                                )
+                                return
+                            }
                             val rangeMsg = generateSequence(error as Throwable) { it.cause }
                                 .filterIsInstance<MediaRangeRequiredException>().firstOrNull()?.message
                             if (rangeMsg != null) {
@@ -5938,6 +6048,26 @@ private data class PendingHttpAuth(
 )
 
 private var pendingHttpAuth by mutableStateOf<PendingHttpAuth?>(null)
+
+private data class PendingSiteDialog(
+    val title: String,
+    val message: String,
+    val showCancel: Boolean,
+    val isTextInput: Boolean = false,
+    val initialText: String = "",
+    val onConfirm: (String) -> Unit,
+    val onDismiss: () -> Unit
+)
+
+private fun formatPromptTitle(raw: String?, fallback: String): String {
+    val t = raw?.takeIf { it.isNotBlank() } ?: return fallback
+    return t
+        .replace(Regex("""^(?:This|The)\s+page\s+at\s+""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""https?://""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex(""":\s*$"""), "")
+}
+
+private var pendingSiteDialog by mutableStateOf<PendingSiteDialog?>(null)
 
 private data class ChoiceOption(
     val id: String,

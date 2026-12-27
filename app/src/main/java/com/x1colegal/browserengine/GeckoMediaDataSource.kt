@@ -2,6 +2,7 @@ package com.x1colegal.browserengine
 
 import android.content.Context
 import android.net.Uri
+import android.util.Base64
 import com.google.android.exoplayer2.C
 import com.google.android.exoplayer2.upstream.BaseDataSource
 import com.google.android.exoplayer2.upstream.DataSource
@@ -25,6 +26,22 @@ private val CONTENT_RANGE = Regex("""bytes (\d+)-(\d+)/(\d+|\*)""", RegexOption.
 internal class MediaRangeRequiredException :
     IOException("This media server must support HTTP byte ranges for large files")
 
+internal class MediaAuthRequiredException(val host: String, val realm: String = "") :
+    IOException("Authentication required for $host")
+
+internal fun basicAuthHeader(context: Context, host: String?, refererHost: String? = null): String? {
+    val prefs = AppPrefs.get(context, "http_auth")
+    val candidates = listOfNotNull(host, refererHost?.takeIf { it != host })
+    for (candidate in candidates) {
+        val user = prefs.getString("${candidate}_user", null) ?: continue
+        val pass = prefs.getString("${candidate}_pass", null) ?: continue
+        if (user.isEmpty() && pass.isEmpty()) continue
+        val token = Base64.encodeToString("$user:$pass".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        return "Basic $token"
+    }
+    return null
+}
+
 @Suppress("DEPRECATION")
 internal fun geckoPlaybackDataSource(
     context: Context,
@@ -33,11 +50,12 @@ internal fun geckoPlaybackDataSource(
     referer: String?,
     onResponse: ((WebResponse) -> Unit)? = null
 ): DataSource.Factory = DefaultDataSource.Factory(context) {
-    GeckoMediaDataSource(executor, userAgent, referer, onResponse)
+    GeckoMediaDataSource(context.applicationContext, executor, userAgent, referer, onResponse)
 }
 
 @Suppress("DEPRECATION")
 internal class GeckoMediaDataSource(
+    private val context: Context,
     private val executor: GeckoWebExecutor,
     private val userAgent: String,
     private val referer: String?,
@@ -80,6 +98,14 @@ internal class GeckoMediaDataSource(
         for ((key, value) in dataSpec.httpRequestHeaders) request.header(key, value)
         request.header("User-Agent", userAgent)
         request.header("Accept-Encoding", "identity")
+        val hasAuthHeader = dataSpec.httpRequestHeaders.keys.any { it.equals("Authorization", ignoreCase = true) }
+        val sameOriginRefererHost = referer?.toHttpUriOrNull()
+            ?.takeIf { it.httpOriginKey() == target.httpOriginKey() }
+            ?.httpHost
+        val authHeader = if (!hasAuthHeader) {
+            basicAuthHeader(context, target.httpHost, sameOriginRefererHost)
+        } else null
+        if (authHeader != null) request.header("Authorization", authHeader)
         referer?.toHttpUriOrNull()?.let { origin ->
             if (origin.httpOriginKey() == target.httpOriginKey()) {
                 request.referrer(origin.buildUpon().fragment(null).build().toString())
@@ -104,6 +130,7 @@ internal class GeckoMediaDataSource(
             for ((key, value) in dataSpec.httpRequestHeaders) retryReq.header(key, value)
             retryReq.header("User-Agent", userAgent)
             retryReq.header("Accept-Encoding", "identity")
+            if (authHeader != null) retryReq.header("Authorization", authHeader)
             referer?.toHttpUriOrNull()?.let { origin ->
                 if (origin.httpOriginKey() == target.httpOriginKey()) {
                     retryReq.referrer(origin.buildUpon().fragment(null).build().toString())
@@ -127,6 +154,13 @@ internal class GeckoMediaDataSource(
                 remaining = 0
                 chunkRemaining = 0
                 closeChunk()
+            }
+            status == 401 -> {
+                val wwwAuth = next.header("WWW-Authenticate").orEmpty()
+                val realm = Regex("""realm="([^"]*)"""", RegexOption.IGNORE_CASE)
+                    .find(wwwAuth)?.groupValues?.getOrNull(1).orEmpty()
+                android.util.Log.w("BrowserEngine", "Media HTTP 401 for $url (host=${target.httpHost} realm=$realm)")
+                throw MediaAuthRequiredException(target.httpHost ?: "site", realm)
             }
             status !in 200..299 -> {
                 android.util.Log.w("BrowserEngine", "Media HTTP $status for $url (range=$usedRange pos=$position)")
