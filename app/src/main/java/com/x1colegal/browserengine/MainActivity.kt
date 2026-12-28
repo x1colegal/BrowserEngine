@@ -2261,8 +2261,13 @@ private class BrowserSession(
                     }
                 }
                 if (request.target == GeckoSession.NavigationDelegate.TARGET_WINDOW_NEW) {
-                    allowNewSession = request.hasUserGesture && !request.isRedirect
+                    traceConnection("onLoadRequest new_win gesture=${request.hasUserGesture} redirect=${request.isRedirect} uri=${request.uri}")
+                    allowNewSession = request.hasUserGesture
                     if (!allowNewSession) {
+                        traceConnection("new_window no_gesture uri=${request.uri}")
+                        if (request.uri.toHttpUriOrNull() != null && redirectChainFromUserGesture) {
+                            session.loadUri(request.uri)
+                        }
                         return GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.DENY)
                     }
                 } else {
@@ -2284,8 +2289,11 @@ private class BrowserSession(
                         applyDesktopSettings(desktopModeFor(request.uri))
                     }
                 }
-                val mime = BrowserNetwork.mediaMime(request.uri, null)
-                if (mime != null && request.uri.toHttpUriOrNull() != null) {
+                val isStreamPlaylist = request.uri.substringBefore('?').substringBefore('#').let { p ->
+                    p.endsWith(".m3u8", ignoreCase = true) || p.endsWith(".mpd", ignoreCase = true)
+                }
+                if (isStreamPlaylist && request.uri.toHttpUriOrNull() != null) {
+                    val mime = BrowserNetwork.mediaMime(request.uri, null)
                     openMedia(MediaTarget(request.uri, mime, request.triggerUri))
                     return GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.DENY)
                 }
@@ -2295,6 +2303,7 @@ private class BrowserSession(
             override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
                 val allowed = allowNewSession
                 allowNewSession = false
+                traceConnection("onNewSession allowed=$allowed uri=$uri")
                 if (!allowed) return null
                 return GeckoResult.fromValue(openPopup(uri))
             }
@@ -2492,12 +2501,21 @@ private class BrowserSession(
             }
 
             override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
-                val mime = BrowserNetwork.mediaMime(response.uri, response.header("Content-Type"))
-                val attachment = response.header("Content-Disposition")
-                    ?.substringBefore(';')?.trim()?.equals("attachment", true) == true
+                val rawType = response.headers.entries
+                    .firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
+                    ?.value?.substringBefore(';')?.trim()?.lowercase()
+                val disposition = response.headers.entries
+                    .firstOrNull { it.key.equals("Content-Disposition", ignoreCase = true) }
+                    ?.value
+                val mime = BrowserNetwork.mediaMime(response.uri, rawType)
+                val attachment = disposition?.contains("attachment", ignoreCase = true) == true
+                val forcedDownload = attachment ||
+                    rawType == "application/octet-stream" ||
+                    rawType == "application/force-download"
+                traceConnection("onExternalResponse status=${response.statusCode} type=$rawType disp=$disposition forced=$forcedDownload uri=${response.uri}")
                 val isDataOrBlob = response.uri.startsWith("data:", ignoreCase = true) ||
                     response.uri.startsWith("blob:", ignoreCase = true)
-                if (!attachment && mime != null && response.uri.toHttpUriOrNull() != null) {
+                if (!forcedDownload && mime != null && response.uri.toHttpUriOrNull() != null) {
                     response.body?.let { runCatching { it.close() } }
                     pendingNavigationUrls.clear()
                     restorePreDownloadSnapshot()
@@ -4514,7 +4532,7 @@ private fun BrowserContent(
                         }
                     }
                 ) {
-                    key(browser.id, browser.mediaReload) {
+                    key(browser.id, browser.mediaReload, media) {
                         VideoPlayer(
                             media, browser.desktop, tabs.executor, lifecycleOwner,
                             supportsPip, inPip, nativeFullscreen, enterPip,
@@ -5743,8 +5761,11 @@ private fun CertificateName(cn: String, o: String, ou: String) {
     var lastTracksDismissAtMs by remember(target) { mutableStateOf(0L) }
     val streamStats = remember(target) { ExoStreamStats() }
     val player = remember(target, desktop, tabId) {
+        val resolvedPlayUrl = resolveLocalPlaybackUri(context, target.playUrl)
         val reused = PipSessionHost.exoPlayer?.takeIf {
-            PipSessionHost.exoActive && (tabId < 0L || PipSessionHost.exoTabId == tabId)
+            PipSessionHost.exoActive &&
+                (tabId < 0L || PipSessionHost.exoTabId == tabId) &&
+                it.currentMediaItem?.localConfiguration?.uri?.toString() == resolvedPlayUrl
         }
         if (reused != null) {
             PipSessionHost.exoDetachedFromMain = false
@@ -5757,9 +5778,11 @@ private fun CertificateName(cn: String, o: String, ou: String) {
             }
             return@remember reused
         }
+        if (PipSessionHost.exoActive && PipSessionHost.exoTabId == tabId) {
+            PipSessionHost.stopExoForTab(tabId)
+        }
         runCatching {
             val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-            val resolvedPlayUrl = resolveLocalPlaybackUri(context, target.playUrl)
             val factory = geckoPlaybackDataSource(
                 context, executor, BrowserNetwork.agent(desktop), target.referer
             ) { response ->

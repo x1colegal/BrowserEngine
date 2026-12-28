@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.11
+
+- Fix switching videos in the same tab so `VideoPlayer` only reuses an active PiP `ExoPlayer` when the media URI matches; otherwise stops the old PiP session and loads the new video (also keys standalone `VideoPlayer` by `media`).
+- Treat `onExternalResponse` media responses with `Content-Disposition: attachment` (case-insensitive) or `application/octet-stream` / `application/force-download` as downloads instead of hijacking them into ExoPlayer.
+- Handle `TARGET_WINDOW_NEW` dynamically: allow user-gestured redirects to open in a new tab, fall back to same-tab navigation for async popups within a user-initiated flow, and only intercept `.m3u8`/`.mpd` playlists in `onLoadRequest` so `onExternalResponse` can inspect `Content-Disposition` for downloadable video files.
+
 ## 6.10
 
 - Reuse saved HTTP Authentication credentials from the page/host (`http_auth` prefs) as a `Basic` `Authorization` header in `GeckoMediaDataSource`, allowing ExoPlayer to play videos opened from HTTP-Auth-protected pages.
