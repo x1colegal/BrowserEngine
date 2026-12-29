@@ -15,7 +15,7 @@ function saveOriginReport(tabId, report) {
       map = new Map();
       lastOriginReports.set(tabId, map);
     }
-    const {id, ready, ...clean} = report;
+    const {id, ready, statusCode: _ignoredStatus, ...clean} = report;
     map.set(origin, clean);
   } catch (_) {}
 }

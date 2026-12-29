@@ -14,7 +14,8 @@
       const navigation = performance.getEntriesByType("navigation")[0];
       const navProtocol = navigation?.nextHopProtocol || "";
       const redirects = Math.max(details?.redirects || 0, navigation?.redirectCount || 0);
-      const statusCode = details?.statusCode || navigation?.responseStatus || 0;
+      const navStatus = navigation?.responseStatus || 0;
+      const statusCode = navStatus || details?.statusCode || 0;
       checkEmptyHttpError(statusCode);
       const payload = details ? {...details, navProtocol, redirects, statusCode}
         : (navProtocol || redirects || statusCode ? {url: location.href, navProtocol, redirects, statusCode} : null);
@@ -41,11 +42,12 @@
   let emptyErrorReported = false;
   function checkEmptyHttpError(statusCode) {
     if (emptyErrorReported || window !== window.top || statusCode < 400) return;
-    if (document.readyState === "loading") return;
+    if (document.readyState !== "complete") return;
     const b = document.body;
     const isEmpty = !b || (
-      b.innerText.trim() === "" &&
-      b.querySelectorAll("img,svg,video,audio,canvas,iframe,object,embed,input,button,form").length === 0
+      b.children.length === 0 &&
+      (b.textContent || "").trim() === "" &&
+      (b.innerText || "").trim() === ""
     );
     if (!isEmpty) return;
     emptyErrorReported = true;
@@ -82,7 +84,7 @@
   window.addEventListener("pageshow", () => {
     if (window !== window.top) return;
     const navStatus = performance.getEntriesByType("navigation")[0]?.responseStatus || 0;
-    checkEmptyHttpError(details?.statusCode || navStatus);
+    checkEmptyHttpError(navStatus || details?.statusCode || 0);
     report();
     browser.runtime.sendNativeMessage("connection", {
       event: "pageshow",

@@ -1,5 +1,10 @@
 # Changelog
 
+## 7.0
+
+- Fix native HTTP error screen falsely replacing HTTP error pages that have content: wait until `document.readyState === "complete"` and only treat the response as empty when `document.body` has no child elements and no text (`textContent` / `innerText`).
+- Prevent `lastOriginReports` fallback in `inspect.js` from leaking a stale `statusCode` from an earlier request on the same origin.
+
 ## 6.12
 
 - Fix `onExternalResponse` `Content-Disposition` check to match only the disposition type (before `;`) instead of searching the entire header string, preventing filenames containing the word `attachment` from being forced into download instead of opening in ExoPlayer.
