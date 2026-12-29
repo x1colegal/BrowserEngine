@@ -69,13 +69,24 @@
     return videos.find(video => !video.paused && !video.ended) || videos[0];
   }
 
+  let lastIframeVideoState = null;
   function reportVideoState() {
     const video = pagePipVideo || currentVideo();
+    if (!video && window === window.top && lastIframeVideoState) {
+      const key = JSON.stringify(lastIframeVideoState);
+      if (port && key !== lastVideoState) {
+        lastVideoState = key;
+        send(lastIframeVideoState);
+      }
+      return;
+    }
+    const playing = Boolean(video && !video.paused && !video.ended && !video.disablePictureInPicture);
+    if (video) notifyParentHasVideo(playing, video);
     const state = {
       action: "video_state",
       width: video?.videoWidth || 0,
       height: video?.videoHeight || 0,
-      playing: Boolean(video && !video.paused && !video.ended && !video.disablePictureInPicture)
+      playing
     };
     const key = JSON.stringify(state);
     if (port && key !== lastVideoState) {
@@ -282,48 +293,159 @@
       }
     }
   }
+  let pipActiveIframe = null;
+  let pipKnownVideoIframe = null;
+  function isIgnoredPipIframe(frame) {
+    const hint = `${frame.name || ""} ${frame.id || ""} ${frame.className || ""} ${frame.getAttribute("src") || ""}`.toLowerCase();
+    return /\b(disqus|chat|comment|coment|ads?|banner|doubleclick|googlesyndication|facebook|twitter|recaptcha|hcaptcha|analytics)\b/.test(hint);
+  }
+  function findPipIframe() {
+    const fullscreen = document.fullscreenElement;
+    if (fullscreen instanceof HTMLIFrameElement) return fullscreen;
+    const fsIframe = fullscreen?.querySelector?.("iframe");
+    if (fsIframe) return fsIframe;
+    if (pipActiveIframe?.isConnected) return pipActiveIframe;
+    if (pipKnownVideoIframe?.isConnected) return pipKnownVideoIframe;
+    const frames = [...document.querySelectorAll("iframe")].filter(frame => {
+      if (isIgnoredPipIframe(frame)) return false;
+      const rect = frame.getBoundingClientRect();
+      return rect.width >= 100 && rect.height >= 60;
+    });
+    const preferred = frames.filter(frame =>
+      frame.hasAttribute("allowfullscreen") ||
+      /player|embed|video|stream/i.test(`${frame.name || ""} ${frame.id || ""} ${frame.getAttribute("src") || ""}`)
+    );
+    const pool = preferred.length ? preferred : frames;
+    let best = null;
+    let bestArea = 0;
+    for (const frame of pool) {
+      const rect = frame.getBoundingClientRect();
+      const area = rect.width * rect.height;
+      if (area > bestArea) {
+        best = frame;
+        bestArea = area;
+      }
+    }
+    return best;
+  }
+  function broadcastPipToFrames(enabled) {
+    if (window === window.top) {
+      try { browser.runtime.sendMessage({ type: "broadcast_pip", enabled }).catch(() => {}); } catch (_) {}
+    }
+    for (const frame of document.querySelectorAll("iframe")) {
+      try { frame.contentWindow?.postMessage({ __browserenginePip: enabled }, "*"); } catch (_) {}
+    }
+  }
+  function notifyParentHasVideo(playing, video) {
+    if (window === window.top) return;
+    const width = video?.videoWidth || 0;
+    const height = video?.videoHeight || 0;
+    try {
+      window.parent?.postMessage({
+        __browserenginePipHasVideo: Boolean(playing),
+        width,
+        height
+      }, "*");
+    } catch (_) {}
+    try {
+      browser.runtime.sendMessage({
+        type: "iframe_video_state",
+        width,
+        height,
+        playing: Boolean(playing)
+      }).catch(() => {});
+    } catch (_) {}
+  }
+  window.addEventListener("message", event => {
+    const data = event.data;
+    if (!data || typeof data !== "object") return;
+    if (typeof data.__browserenginePipHasVideo === "boolean") {
+      const frame = [...document.querySelectorAll("iframe")].find(f => f.contentWindow === event.source);
+      if (frame) {
+        pipKnownVideoIframe = frame;
+        if (data.__browserenginePipHasVideo) pipActiveIframe = frame;
+        else if (pipActiveIframe === frame) pipActiveIframe = null;
+      }
+      const w = Number(data.width) || 0;
+      const h = Number(data.height) || 0;
+      if (window === window.top) {
+        if (!currentVideo()) {
+          const state = {
+            action: "video_state",
+            width: w,
+            height: h,
+            playing: Boolean(data.__browserenginePipHasVideo)
+          };
+          lastIframeVideoState = state;
+          const key = JSON.stringify(state);
+          if (port && key !== lastVideoState) {
+            lastVideoState = key;
+            send(state);
+          }
+        }
+      } else {
+        try {
+          window.parent?.postMessage({
+            __browserenginePipHasVideo: data.__browserenginePipHasVideo,
+            width: w,
+            height: h
+          }, "*");
+        } catch (_) {}
+      }
+    }
+  }, true);
   function presentPip(enabled) {
     inPip = enabled;
     document.documentElement?.classList.toggle("browserengine-pip", enabled);
     if (enabled) {
       pipUserPaused = false;
-      const fullscreen = document.fullscreenElement;
-      const video = (fullscreen instanceof HTMLVideoElement ? fullscreen : fullscreen?.querySelector("video"))
-        || document.querySelector("video");
-      if (video) {
-        pipVideo = video;
-        video.classList.add("browserengine-pip-video");
-        let parent = video.parentElement;
+      for (const ancestor of pipAncestors) ancestor.classList.remove("browserengine-pip-ancestor");
+      pipAncestors = [];
+      if (pipVideo) pipVideo.classList.remove("browserengine-pip-video");
+      pipVideo = null;
+      const video = currentVideo();
+      const target = video || findPipIframe();
+      if (target) {
+        pipVideo = target;
+        target.classList.add("browserengine-pip-video");
+        let parent = target.parentElement;
         while (parent && parent !== document.documentElement) {
           parent.classList.add("browserengine-pip-ancestor");
           pipAncestors.push(parent);
           parent = parent.parentElement;
         }
-        if (video.controls) {
-          controlsVideo = video;
-          video.controls = false;
+        if (target instanceof HTMLVideoElement && target.controls) {
+          controlsVideo = target;
+          target.controls = false;
+        }
+        console.error(
+          "[BrowserEnginePiP]",
+          `top=${window === window.top} tag=${target.tagName} ` +
+          `vw=${target.videoWidth || 0} vh=${target.videoHeight || 0} ` +
+          `iw=${window.innerWidth} ih=${window.innerHeight} ` +
+          `name=${target.getAttribute?.("name") || ""} src=${(target.getAttribute?.("src") || "").slice(0, 80)}`
+        );
+        if (target instanceof HTMLVideoElement) {
+          notifyParentHasVideo(!target.paused && !target.ended, target);
         }
       }
+      if (!video) broadcastPipToFrames(true);
     } else {
+      broadcastPipToFrames(false);
       pipUserPaused = false;
       for (const ancestor of pipAncestors) ancestor.classList.remove("browserengine-pip-ancestor");
       pipAncestors = [];
       if (pipVideo) {
         const v = pipVideo;
+        const isVideo = v instanceof HTMLVideoElement;
         const rawV = v.wrappedJSObject || v;
-        const wasPlaying = !v.paused;
+        const wasPlaying = isVideo && !v.paused && !v.ended;
         v.classList.remove("browserengine-pip-video");
         pipVideo = null;
-        if (wasPlaying) {
+        if (wasPlaying && !pipUserPaused) {
           try {
-            if (origMediaPause) {
-              origMediaPause.call(rawV);
-              setTimeout(() => { (rawV.play ? rawV.play() : v.play?.())?.catch?.(() => {}); }, 120);
-            } else {
-              const pageWin = window.wrappedJSObject;
-              const Evt = pageWin?.Event || Event;
-              rawV.dispatchEvent(new Evt("play"));
-              rawV.dispatchEvent(new Evt("playing"));
+            if (v.paused) {
+              (rawV.play ? rawV.play() : v.play?.())?.catch?.(() => {});
             }
           } catch (_) {}
         }
@@ -734,9 +856,42 @@
   window.addEventListener("hashchange", () => { if (draftLogin?.password) commitDraft(document); });
   window.addEventListener("beforeunload", () => { if (draftLogin?.password) commitDraft(document); });
 
-  connect();
+  if (window === window.top) {
+    connect();
+    window.addEventListener("pageshow", () => { if (!port) connect(); });
+    try {
+      browser.runtime.onMessage.addListener(msg => {
+        if (msg?.type === "iframe_video_state" && !currentVideo()) {
+          const state = {
+            action: "video_state",
+            width: Number(msg.width) || 0,
+            height: Number(msg.height) || 0,
+            playing: Boolean(msg.playing)
+          };
+          lastIframeVideoState = state;
+          const key = JSON.stringify(state);
+          if (port && key !== lastVideoState) {
+            lastVideoState = key;
+            send(state);
+          }
+        }
+      });
+    } catch (_) {}
+  } else {
+    window.addEventListener("message", event => {
+      if (event.data && typeof event.data.__browserenginePip === "boolean") {
+        presentPip(event.data.__browserenginePip);
+      }
+    }, true);
+    try {
+      browser.runtime.onMessage.addListener(msg => {
+        if (msg?.type === "pip_state" && typeof msg.enabled === "boolean") {
+          presentPip(msg.enabled);
+        }
+      });
+    } catch (_) {}
+  }
   document.addEventListener("DOMContentLoaded", queueRefresh, {once: true});
-  window.addEventListener("pageshow", () => { if (!port) connect(); });
   window.addEventListener("pagehide", () => {
     if (draftLogin?.password) commitDraft(document);
     const previous = port;
@@ -751,6 +906,7 @@
     }
     notifyPagePip(false);
     lastVideoState = "";
+    lastIframeVideoState = null;
     presentPip(false);
   });
   document.addEventListener("timeupdate", event => {

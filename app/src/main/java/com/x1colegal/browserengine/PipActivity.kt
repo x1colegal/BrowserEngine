@@ -29,6 +29,8 @@ import org.mozilla.geckoview.GeckoView
 
 internal object PipSessionHost {
     var session: GeckoSession? = null
+    var awaitingClonedSession: Boolean = false
+    var onAttachClonedSession: ((GeckoSession) -> Unit)? = null
     var aspect: Rational = Rational(16, 9)
     var playing: Boolean = true
     var exoActive by mutableStateOf(false)
@@ -41,6 +43,8 @@ internal object PipSessionHost {
     var onAction: ((Boolean) -> Unit)? = null
     var onClosed: ((Boolean) -> Unit)? = null
     var onWebPipEntered: (() -> Unit)? = null
+    var onRequireOverlayPermission: (() -> Unit)? = null
+    var keepPlayingForOverlay: Boolean = false
     var onExoClosed: ((Long, Boolean) -> Unit)? = null
     var exoClosedBehindLiveMs: Long = -1L
     var closePip: (() -> Unit)? = null
@@ -110,9 +114,10 @@ class PipActivity : Activity() {
         window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.BLACK))
         val url = intent.getStringExtra("url")?.takeIf { it.isNotBlank() }
         val hostSession = if (url == null) PipSessionHost.session else null
+        val awaitingCloned = url == null && hostSession == null && PipSessionHost.awaitingClonedSession
 
         val launchId = intent.getStringExtra("exoLaunchId")
-        if ((url == null && hostSession == null) ||
+        if ((url == null && hostSession == null && !awaitingCloned) ||
             (url != null && (launchId == null || launchId != PipSessionHost.exoLaunchId))
         ) {
             finish()
@@ -216,8 +221,7 @@ class PipActivity : Activity() {
                 closedByUser = false
                 finishAndRemoveTask()
             }
-        } else if (hostSession != null) {
-            attachedSession = hostSession
+        } else if (hostSession != null || awaitingCloned) {
             sessionPlaying = PipSessionHost.playing
             val container = android.widget.FrameLayout(this).apply {
                 setBackgroundColor(android.graphics.Color.BLACK)
@@ -231,11 +235,28 @@ class PipActivity : Activity() {
             container.addView(gv)
             geckoView = gv
             setContentView(container)
-            if (!hostSession.isOpen) {
-                hostSession.open(BrowserRuntime.get(applicationContext))
+            fun attachCloned(cloned: GeckoSession) {
+                if (isFinishing || isDestroyed) {
+                    if (cloned.isOpen) cloned.close()
+                    return
+                }
+                PipSessionHost.awaitingClonedSession = false
+                PipSessionHost.onAttachClonedSession = null
+                attachedSession = cloned
+                if (!cloned.isOpen) {
+                    cloned.open(BrowserRuntime.get(applicationContext))
+                }
+                gv.setSession(cloned)
+                cloned.loadUri("about:blank")
+                updateParams()
             }
-            gv.setSession(hostSession)
-            hostSession.loadUri("about:blank")
+            if (hostSession != null) {
+                attachCloned(hostSession)
+            } else {
+                PipSessionHost.onAttachClonedSession = { cloned ->
+                    runOnUiThread { attachCloned(cloned) }
+                }
+            }
             PipSessionHost.closePip = {
                 closedByUser = false
                 finishAndRemoveTask()
@@ -413,6 +434,8 @@ class PipActivity : Activity() {
         val wasHostingSession = attachedSession != null && PipSessionHost.session === attachedSession
         val detachedFromMain = PipSessionHost.exoDetachedFromMain
         PipSessionHost.session = null
+        PipSessionHost.awaitingClonedSession = false
+        PipSessionHost.onAttachClonedSession = null
         PipSessionHost.exoActive = false
         PipSessionHost.exoTabId = null
         PipSessionHost.exoLaunchId = null

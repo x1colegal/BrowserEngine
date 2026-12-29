@@ -1,5 +1,12 @@
 # Changelog
 
+## 7.1
+
+- Allow going to the home screen (`onUserLeaveHint` / `onPictureInPictureRequested`) to automatically enter PiP whenever a video (embedded ExoPlayer or web video) is playing, not only when the video is in fullscreen.
+- Always use GeckoView 163's cloned `PipActivity` (keeping the app in Recents) when `SYSTEM_ALERT_WINDOW` ("Display over other apps") is enabled. Require overlay permission for PiP on API 29+: whenever disabled, do not open PiP and show an `AlertDialog` explaining it with a step-by-step tutorial and **Cancel** / **Go to Settings** buttons.
+- Launch cloned `PipActivity` directly from `PlatformPip`'s `onEnter` callback instead of waiting for Compose `LaunchedEffect`.
+- Inject `video.js` / `video.css` in all frames (`all_frames: true`, extension `1.35`), track the active video iframe across frames via `inspect.js` (`iframe_video_state` / `broadcast_pip`), forward the iframe video's real aspect ratio, remove the `origMediaPause` call on PiP exit, and strengthen PiP CSS rules so nested players hide outer page elements and overlays.
+
 ## 7.0
 
 - Fix native HTTP error screen falsely replacing HTTP error pages that have content: wait until `document.readyState === "complete"` and only treat the response as empty when `document.body` has no child elements and no text (`textContent` / `innerText`).

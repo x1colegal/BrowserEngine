@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "BrowserEngine Connection Inspector",
-  "version": "1.29",
+  "version": "1.35",
   "browser_specific_settings": {
     "gecko": {
       "id": "connection@browserengine.local"
@@ -39,6 +39,7 @@
         "https://*/*",
         "file://*/*"
       ],
+      "all_frames": true,
       "run_at": "document_start",
       "js": [
         "video.js"

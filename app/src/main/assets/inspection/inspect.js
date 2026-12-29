@@ -265,4 +265,15 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       null
     );
   }
+  if (msg?.type === "broadcast_pip" && sender?.tab?.id >= 0) {
+    browser.tabs.sendMessage(sender.tab.id, { type: "pip_state", enabled: Boolean(msg.enabled) }).catch(() => {});
+  }
+  if (msg?.type === "iframe_video_state" && sender?.tab?.id >= 0) {
+    browser.tabs.sendMessage(sender.tab.id, {
+      type: "iframe_video_state",
+      width: Number(msg.width) || 0,
+      height: Number(msg.height) || 0,
+      playing: Boolean(msg.playing)
+    }, { frameId: 0 }).catch(() => {});
+  }
 });

@@ -188,6 +188,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private var pictureInPicture by mutableStateOf(false)
+    private var showOverlayPipDialog by mutableStateOf(false)
+    private var pendingPipAfterOverlay = false
     private var previousOrientation: Int? = null
     private var nativePlayer: Player? = null
     private var pipAspect = Rational(16, 9)
@@ -303,7 +305,85 @@ class MainActivity : ComponentActivity() {
                 pendingExperiments, discontinued, deprecatedPrompt, { deprecatedPrompt = false },
                 ::restartBrowser, experimentPreferences
             )
+            if (showOverlayPipDialog) {
+                LaunchedEffect(Unit) {
+                    browser.current?.session?.setActive(true)
+                }
+                MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
+                    AlertDialog(
+                        onDismissRequest = {
+                            showOverlayPipDialog = false
+                            pendingPipAfterOverlay = false
+                            PipSessionHost.keepPlayingForOverlay = false
+                            experimentPreferences.edit().putBoolean("pending_pip_after_overlay", false).apply()
+                        },
+                        title = { Text("Overlay permission required") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    "Picture-in-Picture will only open when \"Display over other apps\" (or \"Appear on top\") is enabled for BrowserEngine.",
+                                    style = MaterialTheme.typography.bodyLarge
+                                )
+                                Text(
+                                    "How to enable:\n" +
+                                        "1. Tap \"Go to Settings\"\n" +
+                                        "2. Find \"Appear on top\" / \"Display over other apps\"\n" +
+                                        "3. Turn it on for BrowserEngine\n" +
+                                        "4. Return to BrowserEngine and PiP will open automatically",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = {
+                                showOverlayPipDialog = false
+                                pendingPipAfterOverlay = false
+                                PipSessionHost.keepPlayingForOverlay = false
+                                experimentPreferences.edit().putBoolean("pending_pip_after_overlay", false).apply()
+                            }) {
+                                Text("Cancel")
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                showOverlayPipDialog = false
+                                pendingPipAfterOverlay = true
+                                PipSessionHost.keepPlayingForOverlay = true
+                                experimentPreferences.edit().putBoolean("pending_pip_after_overlay", true).commit()
+                                openOverlayPermissionSettings()
+                            }) {
+                                Text("Go to Settings")
+                            }
+                        }
+                    )
+                }
+            }
         }
+        PipSessionHost.onRequireOverlayPermission = {
+            pendingPipAfterOverlay = true
+            PipSessionHost.keepPlayingForOverlay = true
+            experimentPreferences.edit().putBoolean("pending_pip_after_overlay", true).apply()
+            showOverlayPipDialog = true
+        }
+    }
+
+    private fun ensureOverlayPermissionForPip(): Boolean {
+        if (Build.VERSION.SDK_INT < 29 || !PlatformPip.isSupported) return true
+        if (android.provider.Settings.canDrawOverlays(this)) return true
+        pendingPipAfterOverlay = true
+        PipSessionHost.keepPlayingForOverlay = true
+        experimentPreferences.edit().putBoolean("pending_pip_after_overlay", true).apply()
+        showOverlayPipDialog = true
+        return false
+    }
+
+    private fun openOverlayPermissionSettings() {
+        val detailsIntent = Intent(
+            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:$packageName")
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { startActivity(detailsIntent) }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -422,6 +502,30 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        if ((showOverlayPipDialog || pendingPipAfterOverlay || experimentPreferences.getBoolean("pending_pip_after_overlay", false)) &&
+            (Build.VERSION.SDK_INT < 29 || android.provider.Settings.canDrawOverlays(this))
+        ) {
+            val shouldStart = pendingPipAfterOverlay || experimentPreferences.getBoolean("pending_pip_after_overlay", false)
+            android.util.Log.d("BrowserEnginePiP", "onResume overlay granted shouldStart=$shouldStart")
+            showOverlayPipDialog = false
+            pendingPipAfterOverlay = false
+            PipSessionHost.keepPlayingForOverlay = false
+            experimentPreferences.edit().putBoolean("pending_pip_after_overlay", false).apply()
+            if (shouldStart) {
+                window.decorView.postDelayed({
+                    if (!isFinishing && !isDestroyed) {
+                        val tab = browser.current
+                        if (tab?.media != null || tab?.embeddedMedia?.target != null) {
+                            nativePlayer?.play()
+                        } else {
+                            tab?.sendWebPipAction("play", true)
+                            tab?.webMediaSession?.play()
+                        }
+                        enterCurrentVideoPip(deferLaunch = false, autoLeave = false)
+                    }
+                }, 250L)
+            }
+        }
     }
 
     override fun onPause() {
@@ -435,7 +539,10 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         foregroundExperimentCheck?.cancel()
         foregroundExperimentCheck = null
-        if (!isInPictureInPictureMode && !isChangingConfigurations) {
+        if (!isInPictureInPictureMode && !isChangingConfigurations &&
+            !showOverlayPipDialog && !pendingPipAfterOverlay &&
+            !experimentPreferences.getBoolean("pending_pip_after_overlay", false)
+        ) {
             if (!PipSessionHost.exoActive && (PipSessionHost.exoPlayer == null || PipSessionHost.exoPlayer !== nativePlayer)) {
                 nativePlayer?.pause()
             }
@@ -497,7 +604,9 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT < 26 || !supportsPip || PipSessionHost.session != null || PipSessionHost.exoTabId != null) return false
         val exo = nativePlayer
         val playing = exo?.let { it.isPlaying || it.playWhenReady } ?: false
+        android.util.Log.d("BrowserEnginePiP", "enterExoPip requirePlaying=$requirePlaying playing=$playing defer=$deferLaunch")
         if (requirePlaying && !playing) return false
+        if (!ensureOverlayPermissionForPip()) return false
         val posMs = (exo?.currentPosition?.takeIf { it > 0L } ?: tab.mediaPositionMs).coerceAtLeast(0L)
         val isLive = exo?.let { it.isCurrentMediaItemLive || it.isCurrentMediaItemDynamic } ?: false
         val behindLiveMs = if (isLive && exo != null && exo.duration > 0L) {
@@ -564,23 +673,31 @@ class MainActivity : ComponentActivity() {
 
     private fun enterCurrentVideoPip(deferLaunch: Boolean = false, autoLeave: Boolean = false): Boolean {
         val tab = browser.current ?: return false
-        if (tab.nativeHome || tab.url.isEmpty()) return false
+        if (tab.nativeHome || (tab.media == null && tab.embeddedMedia?.target == null && tab.url.isEmpty())) return false
         if (tab.media != null || tab.embeddedMedia?.target != null) {
-            if (autoLeave && tab.media == null && !tab.fullscreen) return false
             return enterExoPip(tab, deferLaunch = deferLaunch, requirePlaying = deferLaunch || autoLeave)
         }
         val eligibleWebVideo = if (autoLeave) {
-            tab.fullscreen && (tab.webVideoPlaying || tab.webPlaying)
+            tab.webVideoPlaying || tab.webPlaying
         } else {
             tab.webVideoPlaying || tab.webPlaying || (tab.fullscreen && tab.webVideoAspect != null)
         }
+        android.util.Log.d(
+            "BrowserEnginePiP",
+            "enterCurrentVideoPip autoLeave=$autoLeave fs=${tab.fullscreen} webVideoPlaying=${tab.webVideoPlaying} " +
+                "webPlaying=${tab.webPlaying} aspect=${tab.webVideoAspect} pending=${tab.pendingClonedPip} " +
+                "hasPipSession=${tab.pipSession != null} isPip=$isInPictureInPictureMode supports=$supportsPip"
+        )
         if (Build.VERSION.SDK_INT < 26 || !supportsPip || isInPictureInPictureMode ||
             tab.nativeHome || tab.url.isEmpty() || !eligibleWebVideo
         ) return false
         if (tab.pendingClonedPip || tab.pipSession != null) return true
         val aspect = tab.webVideoAspect ?: tab.fullscreenAspect
         if (!PlatformPip.isSupported) return enterVideoPip(aspect)
-        tab.requestClonedPip()
+        if (!ensureOverlayPermissionForPip()) return false
+        tab.requestClonedPip(onFailure = {
+            android.util.Log.d("BrowserEnginePiP", "requestClonedPip failed autoLeave=$autoLeave")
+        })
         return true
     }
 
@@ -701,6 +818,7 @@ class MainActivity : ComponentActivity() {
     override fun onRetainCustomNonConfigurationInstance(): Any = browser
 
     override fun onDestroy() {
+        PipSessionHost.onRequireOverlayPermission = null
         experimentPreferences.unregisterOnSharedPreferenceChangeListener(experimentListener)
         if (supportsPip) unregisterReceiver(pipControls)
         setNativePlayer(null)
@@ -1499,6 +1617,41 @@ private fun resolveExternalNavigation(
     return specializedTarget(viewIntent, fallbackUrl = requestUri)?.let { ExternalNavigationResult.Prompt(it) }
 }
 
+private fun launchClonedPip(context: Context, sourceTab: BrowserSession, cloned: GeckoSession) {
+    if (PipSessionHost.session === cloned) return
+    PipSessionHost.session = cloned
+    PipSessionHost.aspect = sourceTab.webVideoAspect ?: sourceTab.fullscreenAspect
+    PipSessionHost.playing = sourceTab.webPlaying
+    PipSessionHost.onAction = { playing ->
+        sourceTab.sendWebPipAction(if (playing) "play" else "pause", playing)
+        if (playing) sourceTab.webMediaSession?.play() else sourceTab.webMediaSession?.pause()
+    }
+    PipSessionHost.onWebPipEntered = { sourceTab.confirmClonedPip(cloned) }
+    PipSessionHost.onClosed = { pause ->
+        if (pause) {
+            sourceTab.sendWebPipAction("pause", false)
+            sourceTab.webMediaSession?.pause()
+        } else {
+            sourceTab.sendWebPipAction("play", true)
+            sourceTab.webMediaSession?.play()
+        }
+        sourceTab.exitClonedPip()
+    }
+    val attach = PipSessionHost.onAttachClonedSession
+    if (attach != null) {
+        attach(cloned)
+        return
+    }
+    val intent = Intent(context, PipActivity::class.java).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { context.startActivity(intent) }.onFailure { err ->
+        android.util.Log.w("BrowserEnginePiP", "startActivity(PipActivity) failed", err)
+        sourceTab.rejectPageVideoPip()
+        sourceTab.exitClonedPip()
+    }
+}
+
 private class BrowserSession(
     val id: Long,
     private val appContext: Context,
@@ -1917,6 +2070,7 @@ private class BrowserSession(
             } else {
                 clearPipSession()
                 pipSession = cloned
+                launchClonedPip(appContext, this, cloned)
             }
         }, onExit = {
             clearPipSession()
@@ -3202,6 +3356,7 @@ private class BrowserSession(
             } else {
                 clearPipSession()
                 pipSession = cloned
+                launchClonedPip(appContext, this, cloned)
             }
         }, onExit = {
             clearPipSession()
@@ -4022,6 +4177,7 @@ private fun BrowserContent(
             }
         }
     }
+    val pipContext = LocalContext.current.applicationContext
     LaunchedEffect(browser.webPipRequested) {
         if (browser.webPipRequested) {
             browser.webPipRequested = false
@@ -4033,6 +4189,9 @@ private fun BrowserContent(
                     browser.pipSession != null || browser.pendingClonedPip
                 ) {
                     browser.rejectPageVideoPip()
+                } else if (Build.VERSION.SDK_INT >= 29 && !android.provider.Settings.canDrawOverlays(pipContext)) {
+                    browser.rejectPageVideoPip()
+                    PipSessionHost.onRequireOverlayPermission?.invoke()
                 } else {
                     browser.requestClonedPip { browser.rejectPageVideoPip() }
                 }
@@ -4042,6 +4201,8 @@ private fun BrowserContent(
             if (PlatformPip.isSupported) {
                 if (browser.pipSession != null) {
                     browser.exitClonedPip()
+                } else if (Build.VERSION.SDK_INT >= 29 && !android.provider.Settings.canDrawOverlays(pipContext)) {
+                    PipSessionHost.onRequireOverlayPermission?.invoke()
                 } else {
                     browser.requestClonedPip()
                 }
@@ -4050,38 +4211,12 @@ private fun BrowserContent(
             }
         }
     }
-    val pipContext = LocalContext.current.applicationContext
     val activeClonedPipTab = tabs.tabs.firstOrNull { it.pipSession != null }
     val activeClonedPipSession = activeClonedPipTab?.pipSession
     LaunchedEffect(activeClonedPipSession) {
         val cloned = activeClonedPipSession ?: return@LaunchedEffect
         val sourceTab = activeClonedPipTab ?: return@LaunchedEffect
-        if (PipSessionHost.session === cloned) return@LaunchedEffect
-        PipSessionHost.session = cloned
-        PipSessionHost.aspect = sourceTab.webVideoAspect ?: sourceTab.fullscreenAspect
-        PipSessionHost.playing = sourceTab.webPlaying
-        PipSessionHost.onAction = { playing ->
-            sourceTab.sendWebPipAction(if (playing) "play" else "pause", playing)
-            if (playing) sourceTab.webMediaSession?.play() else sourceTab.webMediaSession?.pause()
-        }
-        PipSessionHost.onWebPipEntered = { sourceTab.confirmClonedPip(cloned) }
-        PipSessionHost.onClosed = { pause ->
-            if (pause) {
-                sourceTab.sendWebPipAction("pause", false)
-                sourceTab.webMediaSession?.pause()
-            } else {
-                sourceTab.sendWebPipAction("play", true)
-                sourceTab.webMediaSession?.play()
-            }
-            sourceTab.exitClonedPip()
-        }
-        val intent = Intent(pipContext, PipActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching { pipContext.startActivity(intent) }.onFailure {
-            sourceTab.rejectPageVideoPip()
-            sourceTab.exitClonedPip()
-        }
+        launchClonedPip(pipContext, sourceTab, cloned)
     }
     var nativeFullscreen by remember(browser, media) { mutableStateOf(false) }
     val immersiveVideo = (nativeFullscreen || webFullscreen) && !inPip
@@ -5912,7 +6047,7 @@ private fun CertificateName(cn: String, o: String, ou: String) {
             override fun onStop(owner: LifecycleOwner) {
                 val pos = player.currentPosition.coerceAtLeast(0L)
                 if (pos > 0L) onPositionChanged(pos)
-                if (PipSessionHost.exoPlayer !== player) {
+                if (PipSessionHost.exoPlayer !== player && !PipSessionHost.keepPlayingForOverlay) {
                     player.pause()
                 }
             }

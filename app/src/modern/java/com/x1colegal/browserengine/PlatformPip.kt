@@ -44,8 +44,14 @@ internal object PlatformPip {
     fun request(session: GeckoSession, onFallback: () -> Unit = {}) {
         val result: GeckoResult<Void> = session.sessionPictureInPicture.request()
         result.accept(
-            { onFallback() },
-            { onFallback() }
+            {
+                android.util.Log.d("BrowserEnginePiP", "PlatformPip.request resolved")
+                onFallback()
+            },
+            { err ->
+                android.util.Log.w("BrowserEnginePiP", "PlatformPip.request rejected", err)
+                onFallback()
+            }
         )
     }
 
