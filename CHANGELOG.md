@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.12
+
+- Fix `onExternalResponse` `Content-Disposition` check to match only the disposition type (before `;`) instead of searching the entire header string, preventing filenames containing the word `attachment` from being forced into download instead of opening in ExoPlayer.
+
 ## 6.11
 
 - Fix switching videos in the same tab so `VideoPlayer` only reuses an active PiP `ExoPlayer` when the media URI matches; otherwise stops the old PiP session and loads the new video (also keys standalone `VideoPlayer` by `media`).

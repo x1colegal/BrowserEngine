@@ -2508,7 +2508,7 @@ private class BrowserSession(
                     .firstOrNull { it.key.equals("Content-Disposition", ignoreCase = true) }
                     ?.value
                 val mime = BrowserNetwork.mediaMime(response.uri, rawType)
-                val attachment = disposition?.contains("attachment", ignoreCase = true) == true
+                val attachment = disposition?.substringBefore(';')?.trim()?.equals("attachment", ignoreCase = true) == true
                 val forcedDownload = attachment ||
                     rawType == "application/octet-stream" ||
                     rawType == "application/force-download"
